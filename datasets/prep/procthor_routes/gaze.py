@@ -46,6 +46,12 @@ POLICIES = {
     "walker_slow": dict(fix_ms=900, p_path=0.35, p_goal=0.25),
     "saliency": dict(fix_ms=300, saliency=True),
     "objects_small": dict(fix_ms=300, p_path=0.0, p_goal=0.0, a_max=10.0, a0=4.0, ior=0),   # short saccades, any object point
+    # random saccades: amplitude lognormal with mean 4 deg (Matthis et al. 2022: "4 deg, which is the average saccade
+    # magnitude"), sigma_log 0.8; direction = mixture of von Mises (kappa 6) around the cardinals plus uniform (horizontal
+    # and vertical favoured over oblique: Tatler & Vincent 2008; upward fast eye movements while walking: 't Hart &
+    # Einhauser 2012). Weights are our choice; the landing point is back-projected so the fixation is world-stabilised.
+    "random": dict(fix_ms=300, random=True, amp_mean=4.0, amp_sig=0.8, a_min=0.5,
+                   dirs=((0.0, 0.25), (180.0, 0.25), (90.0, 0.20), (270.0, 0.15), (None, 0.15))),
     "walker_small": dict(fix_ms=300, p_path=0.35, p_goal=0.25, a_max=10.0, a0=4.0, ior=0),
 }
 
@@ -188,11 +194,35 @@ class Gaze:
                 return [("saliency", P, 1.0, "saliency")]
         return []
 
+    def _random(self, t, frame):
+        cam, yaw, pitch, rgb, seg, dep = frame
+        pol = self.pol; mu = math.log(pol["amp_mean"]) - pol["amp_sig"] ** 2 / 2
+        dirs, w = [d for d, _ in pol["dirs"]], np.array([q for _, q in pol["dirs"]])
+        for _ in range(50):
+            A = float(self.rng.lognormal(mu, pol["amp_sig"]))
+            d = dirs[self.rng.choice(len(dirs), p=w / w.sum())]
+            th = math.radians(self.rng.uniform(0, 360) if d is None else d + math.degrees(self.rng.vonmises(0.0, 6.0)))
+            ny, npch = yaw + A * math.cos(th), pitch - A * math.sin(th)          # th = 90: up (pitch > 0 looks down)
+            if abs(wrap_deg(ny - math.degrees(self.psi[t]))) > YAW_LIM or not PITCH_LIM[0] <= npch <= PITCH_LIM[1]:
+                continue
+            ij = project(cam, yaw, pitch, cam + basis(ny, npch)[0])
+            if ij is None:
+                continue
+            i, j = int(round(ij[0])), int(round(ij[1]))
+            if not (0 <= i < thor.H and 0 <= j < thor.W):
+                continue
+            P = backproject(cam, yaw, pitch, i, j, float(dep[i, j]))
+            if self.ok(t, P):
+                return [("random", P, 1.0, "random")]
+        return []
+
     def choose(self, t, frame):
         cam, yaw, pitch = frame[:3]
         pol = self.pol
         if pol.get("saliency"):
             cands = self._saliency(t, frame)
+        elif pol.get("random"):
+            cands = self._random(t, frame)
         else:
             u = self.rng.random(); cands = []
             if u < pol["p_path"]:
@@ -204,7 +234,7 @@ class Gaze:
         ok = []
         for oid, P, w, kind in cands:
             ty, tp = look_at(cam, P); A = math.hypot(wrap_deg(ty - yaw), tp - pitch)
-            if A >= 2.0 and A <= pol.get("a_max", 360.0) and self.ok(t, P):
+            if A >= pol.get("a_min", 2.0) and A <= pol.get("a_max", 360.0) and self.ok(t, P):
                 ok.append((oid, P, w * math.exp(-A / pol.get("a0", A0)), kind, A))
         if not ok:
             return None
