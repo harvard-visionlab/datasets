@@ -1,0 +1,322 @@
+"""Targeted eye movements ("gaze") on a planned walk: preview stage, not in the released stores.
+
+The body follows the planned path (position, heading) unchanged. The camera is the EYE: it alternates fixations and
+saccades. During a fixation the gaze holds a fixed 3D world point (perfect stabilisation, as in Matthis et al. 2022:
+the direction is recomputed every frame as the body moves). A saccade jumps to a new target chosen from what is
+visible in the current eye frame (instance segmentation + depth of the last rendered frame), with a minimum-jerk
+profile of duration D = 21 + 2.2 A ms (A = amplitude, deg); at ~88 ms per frame most saccades complete between frames.
+
+Time base: the walks have no time axis. One frame = DT_MS = 0.115 m / 1.3 m/s = 88 ms (normal walking pace).
+
+Policies (what picks the next target):
+  objects   any visible object, door or window (not walls / floor / ceiling), weight sqrt(pixels) * exp(-A / A0)
+  walker    task mix: path ahead (floor point 1.5-4 m ahead on the planned path) P_PATH, the next doorway on the path
+            or the current goal P_GOAL, else an object as in `objects`
+  saliency  spectral-residual saliency peak of the current frame (Hou & Zhang 2007), inhibition of return, no semantics
+Common: fixation duration ~ Gamma(k=4) with mean FIX_MS; inhibition of return over the last 3 targets; amplitude >= 2
+deg; a fixation also ends early when its target leaves the limits (|gaze - heading| > YAW_LIM, pitch outside PITCH_LIM)
+or comes within 0.6 m.
+
+Preview (render env, A100; cd datasets/prep):
+    python -m procthor_routes.gaze --houses-root <src> --plan <goalwalks_plan> --split val --houses 3,16,44 \
+        --frames 240 --out <dir>
+Per house and policy: <out>/house_XXXXX_<policy>.npz (head = steady frames, eye = gaze frames, poses, targets) and
+summary.json (fixation durations, amplitudes, target hit rate = fixations whose target is at the image centre).
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+from pathlib import Path
+
+import numpy as np
+
+from . import thor
+
+DT_MS = 0.115 / 1.3 * 1000          # 88.5 ms per frame at 1.3 m/s
+YAW_LIM, PITCH_LIM = 40.0, (-20.0, 50.0)
+A0 = 12.0                           # amplitude prior scale (deg): favours nearby targets
+STRUCT = ("wall", "floor", "ceiling", "room", "sky")    # instance-id prefixes that are never targets
+F = (thor.W / 2) / math.tan(math.radians(45))          # focal length, px (90 deg HFOV)
+
+POLICIES = {
+    "objects": dict(fix_ms=300, p_path=0.0, p_goal=0.0),
+    "walker": dict(fix_ms=300, p_path=0.35, p_goal=0.25),
+    "walker_slow": dict(fix_ms=900, p_path=0.35, p_goal=0.25),
+    "saliency": dict(fix_ms=300, saliency=True),
+}
+
+
+def basis(yaw, pitch):
+    """Unity camera axes for yaw (deg, clockwise from +z) and pitch (deg, > 0 looks down): forward, right, up."""
+    y, p = math.radians(yaw), math.radians(pitch)
+    f = np.array([math.sin(y) * math.cos(p), -math.sin(p), math.cos(y) * math.cos(p)])
+    r = np.array([math.cos(y), 0.0, -math.sin(y)])
+    u = np.array([math.sin(y) * math.sin(p), math.cos(p), math.cos(y) * math.sin(p)])
+    return f, r, u
+
+
+def look_at(cam, P):
+    v = np.asarray(P, float) - cam
+    return math.degrees(math.atan2(v[0], v[2])), math.degrees(math.atan2(-v[1], math.hypot(v[0], v[2])))
+
+
+def project(cam, yaw, pitch, P):
+    """World point -> (row, col) pixel, or None if behind the camera."""
+    f, r, u = basis(yaw, pitch); v = np.asarray(P, float) - cam; zc = v @ f
+    if zc <= 1e-6:
+        return None
+    return thor.H / 2 - F * (v @ u) / zc - 0.5, thor.W / 2 + F * (v @ r) / zc - 0.5
+
+
+def backproject(cam, yaw, pitch, i, j, depth):
+    """Pixel (row i, col j) with planar depth (m) -> world point."""
+    f, r, u = basis(yaw, pitch)
+    x = (j + 0.5 - thor.W / 2) / F; y = (thor.H / 2 - (i + 0.5)) / F
+    return cam + depth * (f + x * r + y * u)
+
+
+def wrap_deg(a):
+    return (a + 180.0) % 360.0 - 180.0
+
+
+def min_jerk(s):
+    return 10 * s ** 3 - 15 * s ** 4 + 6 * s ** 5
+
+
+def spectral_residual(rgb):
+    """Hou & Zhang 2007 saliency on a 160x120 frame, smoothed, in [0, 1]."""
+    from scipy.ndimage import gaussian_filter, uniform_filter
+    g = rgb.astype(np.float32).mean(-1)
+    Fq = np.fft.fft2(g); logA = np.log(np.abs(Fq) + 1e-8); ph = np.angle(Fq)
+    sal = np.abs(np.fft.ifft2(np.exp(logA - uniform_filter(logA, 3) + 1j * ph))) ** 2
+    sal = gaussian_filter(sal, 3)
+    return sal / (sal.max() + 1e-12)
+
+
+class Gaze:
+    """Fixation/saccade state machine for one walk and one policy."""
+
+    def __init__(self, pos_u, psi_u, goals_u, policy, rng, color_to_id):
+        self.pos, self.psi, self.goals = pos_u, psi_u, goals_u   # goals: [n, 2] floor points in walk order
+        self.pol, self.rng, self.c2id = policy, rng, color_to_id
+        self.s = np.r_[0.0, np.cumsum(np.linalg.norm(np.diff(pos_u, axis=0), axis=1))]   # metres walked
+        self.recent, self.recent_pts = [], []; self.target = None; self.tid = None; self.kind = None
+        self.room, self.goal_t = None, None                                     # set by the caller
+        self.fix_end = -1.0; self.sacc = None; self.log = []
+
+    def cam(self, t):
+        return np.array([self.pos[t, 0], thor.CAM_H, self.pos[t, 1]])
+
+    def ok(self, t, P):
+        yaw, pitch = look_at(self.cam(t), P)
+        return (abs(wrap_deg(yaw - math.degrees(self.psi[t]))) <= YAW_LIM and PITCH_LIM[0] <= pitch <= PITCH_LIM[1]
+                and np.linalg.norm(np.asarray(P) - self.cam(t)) > 0.6)
+
+    def visible(self, P, frame):
+        """P projects inside the last frame and is not hidden (depth at its pixel within 5 % + 5 cm)."""
+        cam, yaw, pitch, rgb, seg, dep = frame
+        ij = project(cam, yaw, pitch, P)
+        if ij is None:
+            return False
+        i, j = int(round(ij[0])), int(round(ij[1]))
+        if not (0 <= i < thor.H and 0 <= j < thor.W):
+            return False
+        f, _, _ = basis(yaw, pitch); zc = (np.asarray(P) - cam) @ f
+        return zc <= dep[i, j] * 1.05 + 0.05
+
+    def _objects(self, t, frame):
+        cam, yaw, pitch, rgb, seg, dep = frame
+        flat = seg[..., :3].reshape(-1, 3); cols, inv, cnt = np.unique(flat, axis=0, return_inverse=True, return_counts=True)
+        inv = inv.reshape(thor.H, thor.W); cands = []
+        for k, (col, n) in enumerate(zip(cols, cnt)):
+            oid = self.c2id.get(tuple(int(v) for v in col))
+            if n < 12 or oid is None or oid.lower().startswith(STRUCT) or oid in self.recent:
+                continue
+            ii, jj = np.nonzero(inv == k)
+            m = np.argmin((ii - ii.mean()) ** 2 + (jj - jj.mean()) ** 2)       # mask pixel nearest its centroid
+            P = backproject(cam, yaw, pitch, ii[m], jj[m], float(dep[ii[m], jj[m]]))
+            cands.append((oid, P, math.sqrt(n), "object"))
+        return cands
+
+    def _path(self, t, frame):
+        d = self.rng.uniform(1.5, 4.0); k = int(np.searchsorted(self.s, self.s[t] + d))
+        if k >= len(self.pos):
+            return []
+        P = np.array([self.pos[k, 0], 0.0, self.pos[k, 1]])
+        return [("path", P, 1.0, "path")] if self.visible(P, frame) else []
+
+    def _goal(self, t, frame):
+        """The next room change on the path within 6 m (doorway, at 1.0 m height), else the current goal (floor)."""
+        ahead = np.nonzero((self.s > self.s[t]) & (self.s < self.s[t] + 6.0))[0]
+        for k in ahead:
+            if self.room[k] != self.room[t] and self.room[k] >= 0:
+                P = np.array([self.pos[k, 0], 1.0, self.pos[k, 1]])
+                if self.visible(P, frame):
+                    return [("doorway", P, 1.0, "doorway")]
+                break
+        if len(self.goals):
+            g = self.goals[min(int(np.searchsorted(self.goal_t, t, side="right")), len(self.goals) - 1)]
+            P = np.array([g[0], 0.0, g[1]])
+            if self.visible(P, frame):
+                return [("goal", P, 1.0, "goal")]
+        return []
+
+    def _saliency(self, t, frame):
+        cam, yaw, pitch, rgb, seg, dep = frame
+        sal = spectral_residual(rgb)
+        ii, jj = np.mgrid[:thor.H, :thor.W]
+        for P in self.recent_pts[-3:]:                                         # inhibition of return
+            ij = project(cam, yaw, pitch, P)
+            if ij is not None:
+                sal *= 1 - np.exp(-((ii - ij[0]) ** 2 + (jj - ij[1]) ** 2) / (2 * 12.0 ** 2))
+        sal *= ((ii - thor.H / 2) ** 2 + (jj - thor.W / 2) ** 2) > (2.0 / 90 * thor.W) ** 2   # >= 2 deg away
+        for idx in np.argsort(sal.ravel())[::-1][:200]:
+            i, j = divmod(int(idx), thor.W)
+            P = backproject(cam, yaw, pitch, i, j, float(dep[i, j]))
+            if self.ok(t, P):
+                return [("saliency", P, 1.0, "saliency")]
+        return []
+
+    def choose(self, t, frame):
+        cam, yaw, pitch = frame[:3]
+        pol = self.pol
+        if pol.get("saliency"):
+            cands = self._saliency(t, frame)
+        else:
+            u = self.rng.random(); cands = []
+            if u < pol["p_path"]:
+                cands = self._path(t, frame)
+            elif u < pol["p_path"] + pol["p_goal"]:
+                cands = self._goal(t, frame)
+            if not cands:
+                cands = self._objects(t, frame)
+        ok = []
+        for oid, P, w, kind in cands:
+            ty, tp = look_at(cam, P); A = math.hypot(wrap_deg(ty - yaw), tp - pitch)
+            if A >= 2.0 and self.ok(t, P):
+                ok.append((oid, P, w * math.exp(-A / A0), kind, A))
+        if not ok:
+            return None
+        w = np.array([c[2] for c in ok]); c = ok[self.rng.choice(len(ok), p=w / w.sum())]
+        return c
+
+    def direction(self, t, frame):
+        """Gaze (yaw, pitch) for frame t, given the last rendered eye frame (None at t = 0)."""
+        now = t * DT_MS; cam = self.cam(t)
+        if self.sacc is not None and now >= self.sacc["t0"] + self.sacc["dur"]:
+            self.sacc = None
+        if self.sacc is None and (now >= self.fix_end or self.target is None or not self.ok(t, self.target)):
+            c = self.choose(t, frame) if frame is not None else None
+            if c is None and (self.target is None or not self.ok(t, self.target)):   # start / nothing valid: look ahead
+                k = min(int(np.searchsorted(self.s, self.s[t] + 5.0)), len(self.pos) - 1)
+                P = np.array([self.pos[k, 0], thor.CAM_H, self.pos[k, 1]]) + 1e-3
+                A = 0.0 if frame is None else math.hypot(wrap_deg(look_at(cam, P)[0] - frame[1]), look_at(cam, P)[1] - frame[2])
+                c = ("ahead", P, 1.0, "ahead", A)
+            if c is not None:
+                prev = (frame[1], frame[2]) if frame is not None else look_at(cam, c[1])
+                oid, P, _, kind, A = c
+                self.sacc = dict(t0=now, dur=21 + 2.2 * A, frm=prev) if frame is not None else None
+                self.target, self.tid, self.kind = P, oid, kind
+                self.recent = (self.recent + [oid])[-3:]; self.recent_pts.append(P)
+                self.fix_end = now + (self.sacc["dur"] if self.sacc else 0) + self.rng.gamma(4.0, self.pol["fix_ms"] / 4.0)
+                self.log.append(dict(t=t, id=oid, kind=kind, amp_deg=round(A, 2), P=[round(float(x), 3) for x in P]))
+            else:
+                self.fix_end = now + DT_MS                                       # keep fixating, retry next frame
+        ty, tp = look_at(cam, self.target)
+        if self.sacc is not None:
+            s = min_jerk(min(1.0, (now - self.sacc["t0"]) / self.sacc["dur"]))
+            fy, fp = self.sacc["frm"]
+            return fy + s * wrap_deg(ty - fy), fp + s * (tp - fp), True
+        return ty, tp, False
+
+
+def rooms_of(pos_u, house) -> np.ndarray:
+    """Room index per frame (floor polygons, even-odd rule; outside all rooms keeps the previous room; -1 before any)."""
+    polys = [np.array([[p["x"], p["z"]] for p in r["floorPolygon"]], float) for r in house["rooms"]]
+
+    def inside(x, z, P):
+        xi, zi, xj, zj = P[:, 0], P[:, 1], np.roll(P[:, 0], 1), np.roll(P[:, 1], 1)
+        cross = ((zi > z) != (zj > z)) & (x < (xj - xi) * (z - zi) / np.where(zj == zi, 1e-12, zj - zi) + xi)
+        return bool(cross.sum() % 2)
+    out, prev = [], -1
+    for x, z in pos_u:
+        r = next((i for i, P in enumerate(polys) if inside(x, z, P)), None)
+        prev = prev if r is None else r; out.append(prev)
+    return np.array(out)
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--houses-root", type=Path, required=True)
+    ap.add_argument("--plan", type=Path, required=True, help="goalwalks plan dir")
+    ap.add_argument("--split", default="val")
+    ap.add_argument("--houses", required=True)
+    ap.add_argument("--seed-index", type=int, default=0)
+    ap.add_argument("--frames", type=int, default=240)
+    ap.add_argument("--policies", default=",".join(POLICIES))
+    ap.add_argument("--out", type=Path, required=True)
+    a = ap.parse_args(argv)
+    from ai2thor.controller import Controller
+    from ai2thor.platform import CloudRendering
+    houses = thor.load_split(a.houses_root, a.split); a.out.mkdir(parents=True, exist_ok=True)
+    c = None; summary = []
+    for hi in [int(x) for x in a.houses.split(",")]:
+        house = houses[hi]
+        if c is None:
+            c = Controller(scene=house, platform=CloudRendering, width=thor.W, height=thor.H, gridSize=0.25, snapToGrid=False,
+                           renderDepthImage=True, renderInstanceSegmentation=True, renderImage=False, makeAgentsVisible=False)
+            c.step(action="PausePhysicsAutoSim")
+        else:
+            thor.reset(c, house)
+        thor.assert_agent_invisible(c, hi, "objects"); cam_id = thor.Camera(c).id
+        z = np.load(a.plan / a.split / f"house_{hi:05d}" / "plan.npz")
+        N = a.frames; pos, psi = z["pos_u"][a.seed_index][:N], z["psi_u"][a.seed_index][:N]
+        gf = z["goal_frames"][a.seed_index]; gf = gf[gf >= 0]
+        goals = z["pos_u"][a.seed_index][gf] if len(gf) else np.zeros((0, 2))
+        room = rooms_of(pos, house)
+
+        def shot(t, yaw, pitch):
+            ev = c.step(action="UpdateThirdPartyCamera", thirdPartyCameraId=cam_id,
+                        position=dict(x=float(pos[t, 0]), y=thor.CAM_H, z=float(pos[t, 1])),
+                        rotation=dict(x=float(pitch), y=float(yaw), z=0.0))
+            return (ev.third_party_camera_frames[cam_id][..., :3].copy(), ev.third_party_instance_segmentation_frames[cam_id].copy(),
+                    ev.third_party_depth_frames[cam_id].astype(np.float32).copy(), ev.color_to_object_id)
+
+        head = np.stack([shot(t, math.degrees(psi[t]), 0.0)[0] for t in range(N)])
+        for pi_, pname in enumerate(a.policies.split(",")):
+            rng = np.random.default_rng([hi, a.seed_index, pi_])
+            g = Gaze(pos, psi, goals, POLICIES[pname], rng, {}); g.room = room; g.goal_t = gf
+            eye = np.zeros_like(head); yaw_g = np.zeros(N); pitch_g = np.zeros(N); sacc = np.zeros(N, bool)
+            tid = np.full(N, -1); hits = []; frame = None
+            for t in range(N):
+                y_, p_, s_ = g.direction(t, frame)
+                rgb, seg, dep, c2id = shot(t, y_, p_); g.c2id = c2id
+                eye[t], yaw_g[t], pitch_g[t], sacc[t], tid[t] = rgb, y_, p_, s_, len(g.log) - 1
+                frame = (g.cam(t), y_, p_, rgb, seg, dep)
+                L = g.log[-1]
+                if not s_ and L["kind"] == "object":                             # self-check: target at the centre
+                    col = tuple(int(v) for v in seg[thor.H // 2, thor.W // 2, :3])
+                    hits.append(c2id.get(col) == L["id"])
+            fix_frames = np.diff([L["t"] for L in g.log] + [N])
+            rel = np.array([wrap_deg(yaw_g[t] - math.degrees(psi[t])) for t in range(N)])
+            rec = dict(house=hi, policy=pname, frames=N, dt_ms=round(DT_MS, 1), fixations=len(g.log),
+                       fix_ms_mean=round(float(fix_frames.mean() * DT_MS), 1), fix_frames_median=float(np.median(fix_frames)),
+                       amp_deg_median=round(float(np.median([L["amp_deg"] for L in g.log[1:]] or [0])), 2),
+                       kinds={k: sum(L["kind"] == k for L in g.log) for k in {L["kind"] for L in g.log}},
+                       object_hit_rate=round(float(np.mean(hits)), 3) if hits else None,
+                       max_abs_gaze_minus_heading=round(float(np.abs(rel).max()), 1),
+                       pitch_range=[round(float(pitch_g.min()), 1), round(float(pitch_g.max()), 1)],
+                       saccade_frames=int(sacc.sum()))
+            np.savez_compressed(a.out / f"house_{hi:05d}_{pname}.npz", head=head, eye=eye, pos_u=pos, psi_u=psi, yaw_deg=yaw_g,
+                                pitch_deg=pitch_g, saccade=sacc, fix_idx=tid,
+                                targets=np.array([L["P"] for L in g.log]), kinds=np.array([L["kind"] for L in g.log]),
+                                ids=np.array([L["id"] for L in g.log]))
+            summary.append(rec); print(json.dumps(rec), flush=True)
+    (a.out / "summary.json").write_text(json.dumps(summary, indent=1))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
