@@ -30,9 +30,10 @@ Checks (every frame / step; a walk is kept only if all pass):
               off that set (seg_bad) and how far beyond the tolerance (seg_max_off_m): corner cutting between frames
   empty       the same against the EMPTY house's own reachable grid (poses are identical in both cells)
   objects     camera point (x, 1.454 m, z) outside every placed object's axis-aligned box (house objects + children,
-              boxes spanning camera height) grown by 0.10 m
-              (near clip); min distance reported
-  kinematics  step <= 0.115 m + 1e-9, |turn| <= 0.15 rad + 1e-9, finite
+              boxes within 0.10 m of camera height); frames < 0.10 m from a box (object_near) and the min distance
+              are reported
+  kinematics  step <= 0.20 m (the generator's floor-correction limit; steps > 0.115 m reported as steps_over_v),
+              |turn| <= 0.15 rad, finite
 Reachable grid = AI2-THOR GetReachablePositions: the agent capsule fits there, i.e. clear of walls, doors frames and
 furniture at all heights the capsule covers.
 

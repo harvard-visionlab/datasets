@@ -63,12 +63,13 @@ def cmd_index(a) -> int:
                 if a.partial:
                     continue
                 sys.exit(f"{hd}: not rendered")
-            rm = json.loads(rj.read_text()); pm = json.loads((a.plan / folder / hd.name / "plan.json").read_text())
+            rm = json.loads(rj.read_text())
+            if rm.get("dropped"):                                         # no plannable walk (no plan.npz)
+                continue
+            pm = json.loads((a.plan / folder / hd.name / "plan.json").read_text())
             hi = rm["house_idx"]
             polys = [np.array([[p["x"], p["z"]] for p in r["floorPolygon"]], float) for r in houses[hi]["rooms"]]
             plan = np.load(a.plan / folder / hd.name / "plan.npz")
-            if rm.get("dropped"):
-                continue
             ok_walks = [w for w in pm["walks"] if w["ok"]]                # unplannable walks are dropped (listed in the card)
             for j, (pw, rw) in enumerate(zip(ok_walks, rm["walks"], strict=True)):
                 assert pw["seed"] == rw["seed"] == int(plan["seeds"][j])
