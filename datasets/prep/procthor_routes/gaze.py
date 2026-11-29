@@ -148,7 +148,7 @@ class Gaze:
                 sel = np.nonzero((ang >= 2.0) & (ang <= self.pol["a_max"]))[0]
                 if not len(sel):
                     continue
-                m = self.rng.choice(sel)
+                wq = np.exp(-ang[sel] / self.pol.get("a0", A0)); m = sel[self.rng.choice(len(sel), p=wq / wq.sum())]
             else:
                 m = np.argmin((ii - ii.mean()) ** 2 + (jj - jj.mean()) ** 2)   # mask pixel nearest its centroid
             P = backproject(cam, yaw, pitch, ii[m], jj[m], float(dep[ii[m], jj[m]]))
@@ -253,6 +253,15 @@ class Gaze:
                 P = self.cam(t) + 5.0 * np.array([math.sin(h), 0.0, math.cos(h)])   # (the path can turn back within 5 m)
                 A = 0.0 if frame is None else math.hypot(wrap_deg(look_at(cam, P)[0] - frame[1]), look_at(cam, P)[1] - frame[2])
                 c = ("ahead", P, 1.0, "ahead", A)
+                am = self.pol.get("a_max")
+                if am and frame is not None and A > am:                          # step at most a_max toward ahead
+                    ay, ap = look_at(cam, P); f_ = am / A
+                    ny, npch = frame[1] + f_ * wrap_deg(ay - frame[1]), frame[2] + f_ * (ap - frame[2])
+                    ij = project(cam, frame[1], frame[2], cam + basis(ny, npch)[0])
+                    if ij is not None:
+                        i, j = int(round(ij[0])), int(round(ij[1]))
+                        if 0 <= i < thor.H and 0 <= j < thor.W:
+                            c = ("ahead", backproject(cam, frame[1], frame[2], i, j, float(frame[5][i, j])), 1.0, "ahead", am)
             if c is not None:
                 prev = (frame[1], frame[2]) if frame is not None else look_at(cam, c[1])
                 oid, P, _, kind, A = c
