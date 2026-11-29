@@ -40,6 +40,8 @@ A0 = 12.0                           # amplitude prior scale (deg): favours nearb
 STRUCT = ("wall", "floor", "ceiling", "room", "sky")    # instance-id prefixes that are never targets
 F = (thor.W / 2) / math.tan(math.radians(45))          # focal length, px (90 deg HFOV)
 
+DIRS = ((0.0, 0.25), (180.0, 0.25), (90.0, 0.20), (270.0, 0.15), (None, 0.15))   # saccade direction mixture (our weights)
+
 POLICIES = {
     "objects": dict(fix_ms=300, p_path=0.0, p_goal=0.0),
     "walker": dict(fix_ms=300, p_path=0.35, p_goal=0.25),
@@ -54,6 +56,12 @@ POLICIES = {
     "random": dict(fix_ms=300, random=True, amp_mean=4.0, amp_sig=0.8, a_min=0.5, a_max=15.0, recentre=True,
                    dirs=((0.0, 0.25), (180.0, 0.25), (90.0, 0.20), (270.0, 0.15), (None, 0.15))),
     "walker_small": dict(fix_ms=300, p_path=0.35, p_goal=0.25, a_max=10.0, a0=4.0, ior=0),
+    # mid: each saccade draws a wanted amplitude A* ~ lognormal(median 17.5 deg, sigma_log 0.35; IQR ~14-22 deg); each
+    # object offers its mask pixel closest to A* (weight sqrt(area) x exp(-|A - A*| / 3 deg)); with no object in reach the
+    # eye jumps A* to any visible surface point (direction as in random, recentring) instead of returning to straight ahead
+    "objects_mid": dict(fix_ms=300, p_path=0.0, p_goal=0.0, a_target=17.5, a_sig=0.35, recentre=True, dirs=DIRS),
+    "walker_mid": dict(fix_ms=300, p_path=0.35, p_goal=0.25, a_target=17.5, a_sig=0.35, recentre=True, dirs=DIRS),
+    "random_mid": dict(fix_ms=300, random=True, amp_median=17.5, amp_sig=0.35, a_min=2.0, recentre=True, dirs=DIRS),
 }
 
 
@@ -150,6 +158,12 @@ class Gaze:
                 if not len(sel):
                     continue
                 wq = np.exp(-ang[sel] / self.pol.get("a0", A0)); m = sel[self.rng.choice(len(sel), p=wq / wq.sum())]
+            elif self.pol.get("a_target"):                                     # mask pixel closest to the wanted A*
+                ang = np.degrees(np.arctan(np.hypot(ii + 0.5 - thor.H / 2, jj + 0.5 - thor.W / 2) / F))
+                m = int(np.argmin(np.abs(ang - self.A_star)))
+                P = backproject(cam, yaw, pitch, ii[m], jj[m], float(dep[ii[m], jj[m]]))
+                cands.append((oid, P, math.sqrt(n) * math.exp(-abs(ang[m] - self.A_star) / 3.0), "object"))
+                continue
             else:
                 m = np.argmin((ii - ii.mean()) ** 2 + (jj - jj.mean()) ** 2)   # mask pixel nearest its centroid
             P = backproject(cam, yaw, pitch, ii[m], jj[m], float(dep[ii[m], jj[m]]))
@@ -195,12 +209,13 @@ class Gaze:
                 return [("saliency", P, 1.0, "saliency")]
         return []
 
-    def _random(self, t, frame):
+    def _random(self, t, frame, A_fix=None, kind="random"):
         cam, yaw, pitch, rgb, seg, dep = frame
-        pol = self.pol; mu = math.log(pol["amp_mean"]) - pol["amp_sig"] ** 2 / 2
+        pol = self.pol
+        mu = math.log(pol["amp_median"]) if "amp_median" in pol else math.log(pol.get("amp_mean", 4.0)) - pol.get("amp_sig", 0.8) ** 2 / 2
         dirs, w = [d for d, _ in pol["dirs"]], np.array([q for _, q in pol["dirs"]])
         for _ in range(50):
-            A = float(self.rng.lognormal(mu, pol["amp_sig"]))
+            A = A_fix if A_fix is not None else float(self.rng.lognormal(mu, pol["amp_sig"]))
             d = dirs[self.rng.choice(len(dirs), p=w / w.sum())]
             th = math.radians(self.rng.uniform(0, 360) if d is None else d + math.degrees(self.rng.vonmises(0.0, 6.0)))
             ey, ep = wrap_deg(yaw - math.degrees(self.psi[t])), pitch                 # eccentricity re heading, pitch 0
@@ -217,12 +232,14 @@ class Gaze:
                 continue
             P = backproject(cam, yaw, pitch, i, j, float(dep[i, j]))
             if self.ok(t, P):
-                return [("random", P, 1.0, "random")]
+                return [(kind, P, 1.0, kind)]
         return []
 
     def choose(self, t, frame):
         cam, yaw, pitch = frame[:3]
         pol = self.pol
+        if pol.get("a_target"):
+            self.A_star = float(self.rng.lognormal(math.log(pol["a_target"]), pol["a_sig"]))
         if pol.get("saliency"):
             cands = self._saliency(t, frame)
         elif pol.get("random"):
@@ -239,7 +256,10 @@ class Gaze:
         for oid, P, w, kind in cands:
             ty, tp = look_at(cam, P); A = math.hypot(wrap_deg(ty - yaw), tp - pitch)
             if A >= pol.get("a_min", 2.0) and A <= pol.get("a_max", 360.0) and self.ok(t, P):
-                ok.append((oid, P, w * math.exp(-A / pol.get("a0", A0)), kind, A))
+                ok.append((oid, P, w * (1.0 if pol.get("a_target") else math.exp(-A / pol.get("a0", A0))), kind, A))
+        if not ok and pol.get("a_target"):                                      # nothing in reach: jump A* to any surface
+            for oid, P, w, kind in self._random(t, frame, A_fix=self.A_star, kind="scene"):
+                ty, tp = look_at(cam, P); ok.append((oid, P, 1.0, kind, math.hypot(wrap_deg(ty - yaw), tp - pitch)))
         if not ok:
             return None
         w = np.array([c[2] for c in ok]); c = ok[self.rng.choice(len(ok), p=w / w.sum())]
