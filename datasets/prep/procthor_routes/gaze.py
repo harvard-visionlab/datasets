@@ -45,6 +45,8 @@ POLICIES = {
     "walker": dict(fix_ms=300, p_path=0.35, p_goal=0.25),
     "walker_slow": dict(fix_ms=900, p_path=0.35, p_goal=0.25),
     "saliency": dict(fix_ms=300, saliency=True),
+    "objects_small": dict(fix_ms=300, p_path=0.0, p_goal=0.0, a_max=10.0, a0=4.0, ior=0),   # short saccades, any object point
+    "walker_small": dict(fix_ms=300, p_path=0.35, p_goal=0.25, a_max=10.0, a0=4.0, ior=0),
 }
 
 
@@ -132,10 +134,17 @@ class Gaze:
         inv = inv.reshape(thor.H, thor.W); cands = []
         for k, (col, n) in enumerate(zip(cols, cnt)):
             oid = self.c2id.get(tuple(int(v) for v in col))
-            if n < 12 or oid is None or oid.lower().startswith(STRUCT) or oid in self.recent:
+            if n < 12 or oid is None or oid.lower().startswith(STRUCT) or oid in self.recent[len(self.recent) - self.pol.get("ior", 3):]:
                 continue
             ii, jj = np.nonzero(inv == k)
-            m = np.argmin((ii - ii.mean()) ** 2 + (jj - jj.mean()) ** 2)       # mask pixel nearest its centroid
+            if self.pol.get("a_max"):                                          # a random mask pixel 2..a_max deg away
+                ang = np.degrees(np.arctan(np.hypot(ii + 0.5 - thor.H / 2, jj + 0.5 - thor.W / 2) / F))
+                sel = np.nonzero((ang >= 2.0) & (ang <= self.pol["a_max"]))[0]
+                if not len(sel):
+                    continue
+                m = self.rng.choice(sel)
+            else:
+                m = np.argmin((ii - ii.mean()) ** 2 + (jj - jj.mean()) ** 2)   # mask pixel nearest its centroid
             P = backproject(cam, yaw, pitch, ii[m], jj[m], float(dep[ii[m], jj[m]]))
             cands.append((oid, P, math.sqrt(n), "object"))
         return cands
@@ -195,8 +204,8 @@ class Gaze:
         ok = []
         for oid, P, w, kind in cands:
             ty, tp = look_at(cam, P); A = math.hypot(wrap_deg(ty - yaw), tp - pitch)
-            if A >= 2.0 and self.ok(t, P):
-                ok.append((oid, P, w * math.exp(-A / A0), kind, A))
+            if A >= 2.0 and A <= pol.get("a_max", 360.0) and self.ok(t, P):
+                ok.append((oid, P, w * math.exp(-A / pol.get("a0", A0)), kind, A))
         if not ok:
             return None
         w = np.array([c[2] for c in ok]); c = ok[self.rng.choice(len(ok), p=w / w.sum())]
