@@ -269,10 +269,11 @@ class Gaze:
             if c is not None:
                 prev = (frame[1], frame[2]) if frame is not None else look_at(cam, c[1])
                 oid, P, _, kind, A = c
-                self.sacc = dict(t0=now, dur=21 + 2.2 * A, frm=prev) if frame is not None else None
+                # the saccade starts between frames (half a frame before this one), so its first frame already shows movement
+                self.sacc = dict(t0=now - DT_MS / 2, dur=21 + 2.2 * A, frm=prev) if frame is not None else None
                 self.target, self.tid, self.kind = P, oid, kind
                 self.recent = (self.recent + [oid])[-3:]; self.recent_pts.append(P)
-                self.fix_end = now + (self.sacc["dur"] if self.sacc else 0) + self.rng.gamma(4.0, self.pol["fix_ms"] / 4.0)
+                self.fix_end = (self.sacc["t0"] + self.sacc["dur"] if self.sacc else now) + self.rng.gamma(4.0, self.pol["fix_ms"] / 4.0)
                 self.log.append(dict(t=t, id=oid, kind=kind, amp_deg=round(A, 2), P=[round(float(x), 3) for x in P]))
             else:
                 self.fix_end = now + DT_MS                                       # keep fixating, retry next frame
