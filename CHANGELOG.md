@@ -2,6 +2,18 @@
 
 All notable changes to this project are documented here.
 
+## [0.27.0] - 2026-11-29
+
+### Added
+- procthor-goalwalks-objects / -empty: drop-in replacement for procthor-walks with goal-directed motion (the
+  procthor-routes goal_directed generator run to 1,000 frames: goals 2-5 m geodesic, 0.115 m/frame, <= 0.15 rad/frame,
+  replanning, 1 m goals in tiny houses). Same houses, seeds, camera, store layout (`-h264-160x120-{train,val,test}`),
+  record fields, encoding and split tables (v1, rtq-r160), minus 32 unplannable walks in 17 houses (23,968 walks per
+  dataset; `splits/dropped.json`). Extra record columns: walkable_m2, goal_min_m, goals, legs, replans, uturns, fixes,
+  path_m, door_crossings. Own RGB / ego-motion stats (ego is forward-dominated: dy_ego mean -0.086, std 0.037). Every
+  store verified (poses exact, PSNR 42.6 / 44.3 dB), cells paired. Card `cards/procthor-goalwalks.md`; prep
+  `prep/procthor_routes/goalwalks.py`, `goalwalks_build.py`. Private S3, lab_storage master, shared netscratch.
+
 ## [0.26.1] - 2026-11-28
 
 ### Added

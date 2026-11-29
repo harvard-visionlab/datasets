@@ -229,6 +229,20 @@ def test_procthor_walks_configs(name):
     assert len(m["stats"]["rgb"]["mean"]) == 3
 
 
+@pytest.mark.parametrize("name", ["procthor-goalwalks-objects", "procthor-goalwalks-empty"])
+def test_procthor_goalwalks_configs(name):
+    """Drop-in for procthor-walks: same stores/splits/window layout; 32 unplannable walks dropped."""
+    cfg = get_config(name); walks = get_config(name.replace("goalwalks", "walks"))
+    assert cfg.is_video and set(cfg.splits) == {"v1", "rtq-r160"} and not cfg.subsets
+    assert set(cfg.stores) == {("h264", "160x120", None)} and set(cfg.stores[("h264", "160x120", None)]) == {"train", "val", "test"}
+    m = cfg.metadata
+    assert m["num_train"] + m["num_val"] + m["num_test"] == m["num_records"] == 24_000 - 32
+    for k in ("num_frames", "window", "fps_convention", "default_split_version"):
+        assert m[k] == walks.metadata[k]
+    for part in ("rgb", "egomotion"):
+        assert len(m["stats"][part]["mean"]) == len(m["stats"][part]["std"]) == 3
+
+
 def test_store_part_picks_folder_store():
     parts = {"train": "s3://b/x-train", "val": "s3://b/x-val", "test": "s3://b/x-test"}
     split = pd.DataFrame({"clip_id": ["train/h0/s0", "train/h1/s0", "val/h2/s0", "test/h3/s0", "val/h4/s0"],
