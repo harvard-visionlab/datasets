@@ -50,7 +50,8 @@ POLICIES = {
     # magnitude"), sigma_log 0.8; direction = mixture of von Mises (kappa 6) around the cardinals plus uniform (horizontal
     # and vertical favoured over oblique: Tatler & Vincent 2008; upward fast eye movements while walking: 't Hart &
     # Einhauser 2012). Weights are our choice; the landing point is back-projected so the fixation is world-stabilised.
-    "random": dict(fix_ms=300, random=True, amp_mean=4.0, amp_sig=0.8, a_min=0.5,
+    # recentre: with probability eccentricity / YAW_LIM the direction points back to (heading, pitch 0) instead (our choice)
+    "random": dict(fix_ms=300, random=True, amp_mean=4.0, amp_sig=0.8, a_min=0.5, a_max=15.0, recentre=True,
                    dirs=((0.0, 0.25), (180.0, 0.25), (90.0, 0.20), (270.0, 0.15), (None, 0.15))),
     "walker_small": dict(fix_ms=300, p_path=0.35, p_goal=0.25, a_max=10.0, a0=4.0, ior=0),
 }
@@ -202,6 +203,9 @@ class Gaze:
             A = float(self.rng.lognormal(mu, pol["amp_sig"]))
             d = dirs[self.rng.choice(len(dirs), p=w / w.sum())]
             th = math.radians(self.rng.uniform(0, 360) if d is None else d + math.degrees(self.rng.vonmises(0.0, 6.0)))
+            ey, ep = wrap_deg(yaw - math.degrees(self.psi[t])), pitch                 # eccentricity re heading, pitch 0
+            if pol.get("recentre") and self.rng.random() < min(1.0, math.hypot(ey, ep) / YAW_LIM):
+                th = math.atan2(ep, -ey) + self.rng.vonmises(0.0, 6.0)               # back toward the centre
             ny, npch = yaw + A * math.cos(th), pitch - A * math.sin(th)          # th = 90: up (pitch > 0 looks down)
             if abs(wrap_deg(ny - math.degrees(self.psi[t]))) > YAW_LIM or not PITCH_LIM[0] <= npch <= PITCH_LIM[1]:
                 continue
