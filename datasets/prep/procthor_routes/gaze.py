@@ -210,8 +210,8 @@ class Gaze:
         if self.sacc is None and (now >= self.fix_end or self.target is None or not self.ok(t, self.target)):
             c = self.choose(t, frame) if frame is not None else None
             if c is None and (self.target is None or not self.ok(t, self.target)):   # start / nothing valid: look ahead
-                k = min(int(np.searchsorted(self.s, self.s[t] + 5.0)), len(self.pos) - 1)
-                P = np.array([self.pos[k, 0], thor.CAM_H, self.pos[k, 1]]) + 1e-3
+                h = self.psi[t]                                                  # 5 m straight ahead along the heading
+                P = self.cam(t) + 5.0 * np.array([math.sin(h), 0.0, math.cos(h)])   # (the path can turn back within 5 m)
                 A = 0.0 if frame is None else math.hypot(wrap_deg(look_at(cam, P)[0] - frame[1]), look_at(cam, P)[1] - frame[2])
                 c = ("ahead", P, 1.0, "ahead", A)
             if c is not None:
@@ -228,8 +228,8 @@ class Gaze:
         if self.sacc is not None:
             s = min_jerk(min(1.0, (now - self.sacc["t0"]) / self.sacc["dur"]))
             fy, fp = self.sacc["frm"]
-            return fy + s * wrap_deg(ty - fy), fp + s * (tp - fp), True
-        return ty, tp, False
+            return fy + s * wrap_deg(ty - fy), float(np.clip(fp + s * (tp - fp), *PITCH_LIM)), True
+        return ty, float(np.clip(tp, *PITCH_LIM)), False
 
 
 def rooms_of(pos_u, house) -> np.ndarray:
