@@ -1,4 +1,4 @@
-"""procthor-goalwalks2: goal-directed walks whose camera moves like a head-mounted walking camera (SpatialVID-like).
+"""procthor-goalwalks2: goal-directed walks whose camera moves like a head-mounted walking camera (SpatialVID-like). 15 Hz, 1.3 m/s.
 
 Same houses, reachable grids (goalwalks plan reach.npy), goal logic, renderer and camera as procthor-goalwalks; only the
 motion differs (tjepa-redux / George 2026-11-30). Targets (per frame at 15 Hz, 60-frame windows): camera turn median
@@ -12,8 +12,8 @@ Motion model (one pose per frame, DT = 1/15 s):
          behind (> 100 deg) is reached through the widest turnaround arc that fits (radius 1.5 -> 0.3 m), never a hairpin
   path   resampled at 5 cm and relaxed as an elastic band (points and their chords stay on the floor, on >= 0.35 m
          clearance where they started there), then lightly Gaussian-smoothed where it stays on the floor
-  speed  OU around V0 = 1.0 m/s (CV SPEED_CV), capped where the path curvature would exceed W_BODY per frame (down to
-         V_MIN), acceleration-limited both ways (ACC)
+  speed  OU around V0 = 1.3 m/s (CV SPEED_CV), eased down where the path curvature would exceed W_BODY per frame,
+         never below V_MIN = 1.0 m/s, acceleration-limited both ways (ACC)
   facing travel direction smoothed in time (zero-phase Gaussian, FACE_SD frames): turns ramp up over ~1.5 s and start
          before the corner
   head   + yaw offset from a slow critically damped noise process (SD HEAD_SD, time scale HEAD_T), soft limit HEAD_LIM;
@@ -40,16 +40,16 @@ from . import thor
 
 FPS = 15.0
 N_FRAMES = 1000
-V0 = 1.0 / FPS                 # cruising pace, m/frame (1.0 m/s)
+V0 = 1.3 / FPS                 # cruising pace, m/frame (1.3 m/s)
 SPEED_CV, TAU_V = 0.08, 3.0 * FPS
-V_MIN = 0.25 * V0              # slowest pace at sharp corners (no stops)
-ACC = 0.25 / FPS / FPS         # speed change limit, m/frame per frame (0.25 m/s^2)
-W_BODY = math.radians(2.5)     # body turn rate above which the walker slows down, rad/frame
+V_MIN = 1.0 / FPS              # slowest pace in the tightest turns (1.0 m/s): walkers slow only a little (George 2026-11-30)
+ACC = 0.3 / FPS / FPS          # speed change limit, m/frame per frame (0.3 m/s^2): eases in and out of turns
+W_BODY = math.radians(4.0)     # turn rate above which the walker slows (toward V_MIN), rad/frame
 DS = 0.05                      # path resolution, m
 KSMOOTH = 0.6                  # curvature smoothing along the path (Gaussian sd, m)
 RELAX_IT, RELAX_A = 800, 0.45  # elastic band iterations and step
-HEAD_SD, HEAD_T, HEAD_LIM = math.radians(20.0), 10.0 * FPS, math.radians(40.0)
-FACE_SD = 22.0                 # facing smoothing in time, frames (Gaussian sd); LEAD_D, LEAD_K unused
+HEAD_SD, HEAD_T, HEAD_LIM = math.radians(15.0), 10.0 * FPS, math.radians(40.0)
+FACE_SD = 28.0                 # facing smoothing in time, frames (Gaussian sd): turns spread over ~3-4 s
 LEAD_D, LEAD_K = 1.5, 0.3      # head leads turns: offset += LEAD_K x (path heading LEAD_D m ahead - heading now)
 PITCH0, PITCH_SD, ROLL_SD, PR_T = math.radians(2.0), math.radians(1.5), math.radians(0.6), 6.0 * FPS
 GOAL_LO, GOAL_HI = 3.0, 25.0
