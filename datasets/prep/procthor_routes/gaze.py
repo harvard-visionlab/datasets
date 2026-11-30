@@ -31,6 +31,17 @@ plan; pos_h/head_h = the stored procthor-walks convention; yaw_deg/pitch_deg = c
 fixation fix_t, amp_deg, targets [x, y, z] m, kinds, ids) and render.json (per-walk summary), written last (resumable).
 Random draws are seeded per (split, house, seed, policy name), so a walk renders identically in any job or subset.
 An empty-house render would replay these camera poses exactly (same body path, same yaw/pitch per frame).
+
+Index (CPU; trajectory-only tables for analysis, no RGB):
+    python -m procthor_routes.gaze index --out <render dir> --index-out <dir>
+<dir>/trajectories_<policy>.npz and trajectories_none.npz (the goalwalks body path, no eye movements), arrays
+[walks, ...]: clip_id; ego [999, 4]; ego_body [999, 3]; pos_h [1000, 2]; head_h, eye_h, pitch_rad [1000]; saccade,
+fix_idx [1000]. <dir>/fixations/<clip>_<policy>.npz per walk; <dir>/index.csv one row per (walk, policy).
+Ego (agreed with tjepa-redux 2026-11-29): (dx_ego, dy_ego, dtheta_yaw, dpitch) between frames t and t+1, in m, m, rad,
+rad. Translation is the step rotated into the PREVIOUS frame's camera-yaw axes (procthor-walks convention: dx > 0 =
+right, forward = -dy); dtheta_yaw > 0 = left turn of the camera; dpitch > 0 = looking further down. Roll is always 0 and
+camera height fixed (1.454 m). ego_body = (dx, dy, dtheta) of the body heading, i.e. the goalwalks ego; for 'none' ego
+= ego_body with dpitch = 0. Frames are steps of 88.5 ms (the store's fps = 30 is nominal).
 """
 from __future__ import annotations
 
@@ -469,9 +480,62 @@ def cmd_render(a) -> int:
     return 0
 
 
+def ego4(pos_h, head_h, pitch_deg):
+    """(dx_ego, dy_ego, dtheta_yaw, dpitch) between consecutive frames: the procthor-walks ego (step rotated into the
+    PREVIOUS frame's yaw axes; forward = -dy, dtheta > 0 = left turn; m, m, rad) plus dpitch (rad, > 0 = further down)."""
+    step = pos_h[1:] - pos_h[:-1]; c, s = np.cos(head_h[:-1]), np.sin(head_h[:-1])
+    return np.stack([step[:, 0] * c - step[:, 1] * s, step[:, 0] * s + step[:, 1] * c,
+                     (np.diff(head_h) + np.pi) % (2 * np.pi) - np.pi, np.diff(np.radians(pitch_deg))], -1)
+
+
+def cmd_index(a) -> int:
+    """Trajectory-only tables from a render dir: per policy (and 'none' = the goalwalks body path) one npz of
+    [walks, 1000(-1), ...] arrays, plus index.csv (one row per walk and policy). No RGB."""
+    rows, per = [], {}
+    for rj in sorted(a.out.glob("*/house_*/render.json")):
+        m = json.loads(rj.read_text())
+        if m.get("dropped"):
+            continue
+        for w in m["walks"]:
+            split, hi, seed, pol = m["split"], m["house_idx"], w["seed"], w["policy"]
+            z = np.load(rj.parent / f"seed_{seed}_{pol}.npz")
+            pos_h = z["pos_h"].astype(np.float64); head_h = z["head_h"].astype(np.float64)
+            eye_h = np.array([thor.to_habitat(x, zz, y)[2] for (x, zz), y in zip(z["pos_u"], z["yaw_deg"])])
+            cid = f"{split}/house_{hi:05d}/seed_{seed}"
+            for name, hd, pitch in ((pol, eye_h, z["pitch_deg"]), ("none", head_h, np.zeros(len(head_h)))):
+                if name == "none" and any(r["clip_id"] == cid and r["policy"] == "none" for r in rows):
+                    continue
+                d = per.setdefault(name, {k: [] for k in ("clip_id", "ego", "ego_body", "pos_h", "head_h", "eye_h",
+                                                          "pitch_rad", "saccade", "fix_idx")})
+                d["clip_id"].append(cid); d["ego"].append(ego4(pos_h, hd, pitch)); d["ego_body"].append(ego4(pos_h, head_h, np.zeros(len(head_h)))[:, :3])
+                d["pos_h"].append(pos_h); d["head_h"].append(head_h); d["eye_h"].append(hd); d["pitch_rad"].append(np.radians(pitch))
+                d["saccade"].append(z["saccade"] if name != "none" else np.zeros(len(head_h), bool))
+                d["fix_idx"].append(z["fix_idx"] if name != "none" else np.full(len(head_h), -1))
+                if name != "none":
+                    np.savez_compressed(a.index_out / "fixations" / f"{cid.replace('/', '_')}_{name}.npz", fix_t=z["fix_t"],
+                                        amp_deg=z["amp_deg"], targets=z["targets"], kinds=z["kinds"], ids=z["ids"])
+                rows.append(dict(clip_id=cid, split=split, house_idx=hi, seed=seed, policy=name,
+                                 **({k: w[k] for k in ("fixations", "fix_ms_mean", "amp_deg_median", "object_hit_rate",
+                                                       "max_abs_gaze_minus_heading")} if name != "none" else {})))
+    for name, d in per.items():
+        np.savez_compressed(a.index_out / f"trajectories_{name}.npz", **{k: np.stack(v) for k, v in d.items()})
+        print(name, len(d["clip_id"]), "walks", flush=True)
+    keys = sorted({k for r in rows for k in r}, key=lambda k: list(rows[0]).index(k) if k in rows[0] else 99)
+    with open(a.index_out / "index.csv", "w") as f:
+        f.write(",".join(keys) + "\n")
+        for r in rows:
+            f.write(",".join("" if r.get(k) is None else str(r.get(k)) for k in keys) + "\n")
+    return 0
+
+
 def main(argv=None) -> int:
     import sys
     argv = list(sys.argv[1:] if argv is None else argv)
+    if argv and argv[0] == "index":
+        ap = argparse.ArgumentParser(); ap.add_argument("--out", type=Path, required=True, help="render dir")
+        ap.add_argument("--index-out", type=Path, required=True); a = ap.parse_args(argv[1:])
+        (a.index_out / "fixations").mkdir(parents=True, exist_ok=True)
+        return cmd_index(a)
     render = bool(argv) and argv[0] == "render"
     ap = argparse.ArgumentParser()
     ap.add_argument("--houses-root", type=Path, required=True)
