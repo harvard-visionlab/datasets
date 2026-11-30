@@ -45,6 +45,8 @@ DIRS = ((0.0, 0.25), (180.0, 0.25), (90.0, 0.20), (270.0, 0.15), (None, 0.15))  
 POLICIES = {
     "objects": dict(fix_ms=300, p_path=0.0, p_goal=0.0),
     "walker": dict(fix_ms=300, p_path=0.35, p_goal=0.25),
+    "objects_in": dict(fix_ms=300, p_path=0.0, p_goal=0.0, erode=2),       # objects / walker, interior pixel only
+    "walker_in": dict(fix_ms=300, p_path=0.35, p_goal=0.25, erode=2),
     "walker_slow": dict(fix_ms=900, p_path=0.35, p_goal=0.25),
     "saliency": dict(fix_ms=300, saliency=True),
     "objects_small": dict(fix_ms=300, p_path=0.0, p_goal=0.0, a_max=10.0, a0=4.0, ior=0),   # short saccades, any object point
@@ -178,7 +180,10 @@ class Gaze:
                 cands.append((oid, P, math.sqrt(n) * math.exp(-abs(ang[m] - self.A_star) / 3.0), "object"))
                 continue
             else:
-                m = np.argmin((ii - ii.mean()) ** 2 + (jj - jj.mean()) ** 2)   # mask pixel nearest its centroid
+                ci, cj = ii.mean(), jj.mean()
+                if self.pol.get("erode"):                                      # interior pixels only
+                    ii, jj = np.nonzero(interior(inv == k, self.pol["erode"]))
+                m = np.argmin((ii - ci) ** 2 + (jj - cj) ** 2)                 # mask pixel nearest its centroid
             P = backproject(cam, yaw, pitch, ii[m], jj[m], float(dep[ii[m], jj[m]]))
             cands.append((oid, P, math.sqrt(n), "object"))
         return cands
