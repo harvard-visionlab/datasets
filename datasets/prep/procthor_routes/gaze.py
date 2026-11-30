@@ -94,6 +94,18 @@ def backproject(cam, yaw, pitch, i, j, depth):
     return cam + depth * (f + x * r + y * u)
 
 
+def interior(mask, depth=2):
+    """Mask pixels at least `depth` px (4-neighbour erosion) from the mask edge; the deepest non-empty level if thinner."""
+    out = mask
+    for _ in range(depth):
+        m = out.copy(); m[1:] &= out[:-1]; m[:-1] &= out[1:]; m[:, 1:] &= out[:, :-1]; m[:, :-1] &= out[:, 1:]
+        m[0] = m[-1] = False; m[:, 0] = m[:, -1] = False                     # image border counts as an edge
+        if not m.any():
+            break
+        out = m
+    return out
+
+
 def wrap_deg(a):
     return (a + 180.0) % 360.0 - 180.0
 
@@ -158,7 +170,8 @@ class Gaze:
                 if not len(sel):
                     continue
                 wq = np.exp(-ang[sel] / self.pol.get("a0", A0)); m = sel[self.rng.choice(len(sel), p=wq / wq.sum())]
-            elif self.pol.get("a_target"):                                     # mask pixel closest to the wanted A*
+            elif self.pol.get("a_target"):                                     # interior mask pixel closest to A*
+                ii, jj = np.nonzero(interior(inv == k, self.pol.get("erode", 2)))
                 ang = np.degrees(np.arctan(np.hypot(ii + 0.5 - thor.H / 2, jj + 0.5 - thor.W / 2) / F))
                 m = int(np.argmin(np.abs(ang - self.A_star)))
                 P = backproject(cam, yaw, pitch, ii[m], jj[m], float(dep[ii[m], jj[m]]))
