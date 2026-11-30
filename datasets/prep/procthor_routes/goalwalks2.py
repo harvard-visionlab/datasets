@@ -10,6 +10,9 @@ Motion model (one pose per frame, DT = 1/15 s):
   route  chained geodesic legs (furnished reachable grid, clearance-weighted) to goals 3-25 m away in open floor
          (clearance >= 0.75 m when possible), preferring far goals whose path leaves within 60 deg of the heading; a goal
          behind (> 100 deg) is reached through the widest turnaround arc that fits (radius 1.5 -> 0.3 m), never a hairpin
+  vary   route diversity: goals are weighted down by a decaying per-node memory of where recent legs went
+         (inhibition of return, IOR_*), and 70 % of legs >= 3 m pass a held waypoint in open floor beside the shortest
+         path (VIA_*), so repeated legs through a room take different lines. diversity() reports coverage and retrace
   path   resampled at 5 cm and relaxed as an elastic band (points and their chords stay on the floor, on >= 0.35 m
          clearance where they started there), then lightly Gaussian-smoothed where it stays on the floor
   speed  OU around V0 = 1.3 m/s (CV SPEED_CV), eased down where the path curvature would exceed W_BODY per frame,
@@ -53,6 +56,8 @@ FACE_SD = 28.0                 # facing smoothing in time, frames (Gaussian sd):
 LEAD_D, LEAD_K = 1.5, 0.3      # head leads turns: offset += LEAD_K x (path heading LEAD_D m ahead - heading now)
 PITCH0, PITCH_SD, ROLL_SD, PR_T = math.radians(2.0), math.radians(1.5), math.radians(0.6), 6.0 * FPS
 GOAL_LO, GOAL_HI = 3.0, 25.0
+IOR_K, IOR_DECAY, IOR_R = 6.0, 0.93, 0.75   # inhibition of return: weight, per-leg memory decay, visit radius (m)
+VIA_P, VIA_R = 0.7, 1.5        # share of legs (>= 3 m) given a waypoint beside the shortest path; search radius (m)
 CLEAR_MIN = 0.35               # elastic band keeps points on floor with at least this clearance when possible
 SPLIT_CODE = {"train": 0, "val": 1, "test": 2}
 SEEDS = (1000, 1001)
@@ -120,8 +125,10 @@ def leave_dir(h, i0, g, dist=1.0):
     return math.atan2(*(seg[k] - seg[0]))
 
 
-def goal_from(h, i0, rng, psi, last):
-    """A goal 2.5-9 m away whose path leaves roughly ahead (weights 1 / .2 / .02 for < 60 / < 110 / more deg)."""
+def goal_from(h, i0, rng, psi, last, visits=None):
+    """A goal GOAL_LO-GOAL_HI m away whose path leaves roughly ahead (weights 1 / .2 / .02 for < 60 / < 110 / more deg),
+    favouring long legs (x d) and, with `visits` (per-node recent-visit memory), paths through places not walked lately
+    (x exp(-IOR_K x mean visits along the path beyond its first metre): inhibition of return)."""
     d = h.geo[i0]; c = np.where((d >= GOAL_LO) & (d <= GOAL_HI))[0]
     for cm in (0.75, 0.6, 0.45):                               # goals in open floor, not in corners
         if (h.clear[c] >= cm).sum() >= 3:
@@ -136,7 +143,10 @@ def goal_from(h, i0, rng, psi, last):
     if len(c) > 60:
         c = rng.choice(c, 60, replace=False)
     ang = np.array([abs(wrap(leave_dir(h, i0, g) - psi)) for g in c])
-    w = np.where(ang < math.radians(60), 1.0, np.where(ang < math.radians(110), 0.2, 0.02)) * d[c] ** 2   # far goals: long legs
+    w = np.where(ang < math.radians(60), 1.0, np.where(ang < math.radians(110), 0.2, 0.02)) * d[c]
+    if visits is not None:
+        nov = np.array([visits[h.tree.query(h.path(i0, g)[4:])[1]].mean() if len(h.path(i0, g)) > 4 else visits[g] for g in c])
+        w = w * np.exp(-IOR_K * nov)
     return int(c[rng.choice(len(c), p=w / w.sum())])
 
 
@@ -174,6 +184,7 @@ def plan_walk(h: P.House, rng, n_frames=N_FRAMES):
     good = np.where(h.clear >= 0.5)[0]
     good = good if len(good) else np.arange(len(h.reach))
     cur = int(rng.choice(good)); last = None; p = h.reach[cur].astype(float)
+    visits = np.zeros(len(h.reach))
     g0 = goal_from(h, cur, rng, 0.0, None)
     if g0 is None:
         return None, {"fail": "no_goal"}
@@ -182,7 +193,7 @@ def plan_walk(h: P.House, rng, n_frames=N_FRAMES):
     need = n_frames * V0 * 1.3 + 5.0; L = 0.0; g = g0
     while L < need:                                       # route = chained geodesic legs to goals ahead
         if g is None:
-            g = goal_from(h, cur, rng, psi, last)
+            g = goal_from(h, cur, rng, psi, last, visits)
             if g is None:
                 return None, {"fail": "no_goal"}
         want = leave_dir(h, cur, g)
@@ -195,6 +206,16 @@ def plan_walk(h: P.House, rng, n_frames=N_FRAMES):
         seg = h.path(cur, g)
         if seg is None:
             return None, {"fail": "no_path"}
+        via = None
+        if len(seg) >= 12 and rng.random() < VIA_P:        # a waypoint beside the shortest path: legs through a room vary
+            mid = seg[len(seg) // 2]; c = np.array(h.tree.query_ball_point(mid, VIA_R), int)
+            if len(c):
+                from scipy.spatial import cKDTree
+                off = cKDTree(seg).query(h.reach[c])[0]; detour = h.geo[cur, c] + h.geo[c, g]
+                c = c[(h.clear[c] >= 0.6) & (off >= 0.5) & (detour <= 1.4 * h.geo[cur, g])]
+                if len(c):
+                    wv = np.exp(-IOR_K * visits[c]); via = int(c[rng.choice(len(c), p=wv / wv.sum())])
+                    seg = np.vstack([h.path(cur, via), h.path(via, g)[1:]])
         fwd = np.array([math.sin(psi), math.cos(psi)]); k = 1               # join at the first path node that is
         for kk in range(1, min(len(seg), 8)):                                 # ahead and in straight sight
             q = seg[kk]; ln = p + np.linspace(0, 1, 12)[:, None] * (q - p)
@@ -203,7 +224,13 @@ def plan_walk(h: P.House, rng, n_frames=N_FRAMES):
         seg = resample(np.vstack([p, seg[k:]]))[1:]
         if not len(seg):
             g = None; continue
-        pts.append(seg); fixed.append(np.zeros(len(seg), bool)); L += len(seg) * DS; goals_s.append(L)
+        fs = np.zeros(len(seg), bool)
+        if via is not None:                                # hold the waypoint so the band cannot pull the leg back
+            iv = int(np.argmin(np.linalg.norm(seg - h.reach[via], axis=1))); fs[max(0, iv - 2): iv + 3] = True
+        pts.append(seg); fixed.append(fs); L += len(seg) * DS; goals_s.append(L)
+        visits *= IOR_DECAY                                # remember where this leg went
+        seen = np.unique(np.concatenate([np.array(x, int) for x in h.tree.query_ball_point(seg[::4], IOR_R)]))
+        visits[seen] += 1.0
         psi = math.atan2(*(seg[-1] - seg[-2])) if len(seg) > 1 else psi; p = seg[-1]; last, cur, g = cur, g, None
     poly = np.vstack(pts); fx = np.concatenate(fixed)
     from scipy.ndimage import gaussian_filter1d
@@ -279,6 +306,19 @@ def stats(walks, win=60):
             "win_turn_med_deg": float(np.median(tot)), "win_turn_p90_deg": float(np.percentile(tot, 90)),
             "off_med_deg": float(np.median(off)), "off_gt20": float((off > 20).mean()), "off_gt90": float((off > 90).mean()),
             "step_cv_med": float(np.median(cv)), "windows": len(tot)}
+
+
+def diversity(h: P.House, pos, heading, gap=150, r=0.5, ang=math.radians(30)):
+    """Route diversity of one walk: coverage = share of reachable nodes within r of the path; retrace = share of frames
+    within r of an earlier frame (> gap frames before) whose heading differs by < ang (same place, same direction)."""
+    from scipy.spatial import cKDTree
+    cov = float(len(set(np.concatenate([np.array(x, int) for x in h.tree.query_ball_point(pos, r)]))) / len(h.reach))
+    t = cKDTree(pos); hits = 0
+    for i, nb in enumerate(t.query_ball_point(pos, r)):
+        nb = np.array(nb); nb = nb[nb < i - gap]
+        if len(nb) and (np.abs(wrap(heading[nb] - heading[i])) < ang).any():
+            hits += 1
+    return {"coverage": round(cov, 3), "retrace": round(hits / len(pos), 3)}
 
 
 def cmd_plan(a) -> int:
