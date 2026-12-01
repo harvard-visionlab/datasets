@@ -322,7 +322,10 @@ def diversity(h: P.House, pos, heading, gap=150, r=0.5, ang=math.radians(30)):
 
 
 def cmd_plan(a) -> int:
+    global VIA_P
     from .goalwalks import parse_houses
+    if a.via_p is not None:
+        VIA_P = a.via_p                                    # 0 = v3b: legs run goal to goal, inhibition of return kept
     ids = parse_houses(a.houses); out = a.out / a.split
     if a.shard:
         k, n = (int(x) for x in a.shard.split("/")); ids = ids[k::n]
@@ -402,6 +405,7 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(); sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("plan"); p.add_argument("--plan-in", type=Path, required=True); p.add_argument("--split", required=True)
     p.add_argument("--houses", required=True); p.add_argument("--out", type=Path, required=True); p.add_argument("--shard", default="")
+    p.add_argument("--via-p", type=float, default=None, help=f"waypoint share of legs (default {VIA_P})")
     s = sub.add_parser("stats"); s.add_argument("--out", type=Path, required=True); s.add_argument("--split", required=True)
     r = sub.add_parser("render"); r.add_argument("--houses-root", type=Path, required=True); r.add_argument("--split", required=True)
     r.add_argument("--out", type=Path, required=True, help="plan dir"); r.add_argument("--out-render", type=Path, required=True)
