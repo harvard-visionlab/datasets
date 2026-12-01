@@ -382,6 +382,8 @@ def cmd_render(a) -> int:
     houses = thor.load_split(a.houses_root, a.split); c = None; od = a.out_render / a.split; od.mkdir(parents=True, exist_ok=True)
     for item in a.walks.split(","):
         hi, seed = (int(x) for x in item.split(":"))
+        if (od / f"house_{hi:05d}_seed_{seed}.npz").exists():      # restart-safe
+            continue
         z = np.load(a.out / a.split / f"house_{hi:05d}" / "plan.npz"); j = [int(x) for x in z["seeds"]].index(seed)
         house = houses[hi]; t = time.time()
         if c is None:
@@ -394,9 +396,10 @@ def cmd_render(a) -> int:
                         for (x, zz), q, pp, rr in zip(pos, yaw, pitch, roll)])
         hb = np.array([thor.to_habitat(x, zz, math.degrees(q)) for (x, zz), q in zip(pos, yaw)])
         bb = np.array([thor.to_habitat(x, zz, math.degrees(q)) for (x, zz), q in zip(pos, z["psi_u"][j])])
-        np.savez_compressed(od / f"house_{hi:05d}_seed_{seed}.npz", rgb=rgb, pos_u=pos, travel_u=z["psi_u"][j], yaw_u=yaw,
+        np.savez_compressed(od / f"house_{hi:05d}_seed_{seed}.tmp.npz", rgb=rgb, pos_u=pos, travel_u=z["psi_u"][j], yaw_u=yaw,
                             pitch=pitch, roll=roll, pos_h=hb[:, :2], head_h=hb[:, 2], ego=ego4(hb[:, :2], hb[:, 2], pitch),
                             ego_body=ego4(bb[:, :2], bb[:, 2], np.zeros(len(pos)))[:, :3], goal_frames=z["goal_frames"][j], fps=FPS)
+        (od / f"house_{hi:05d}_seed_{seed}.tmp.npz").rename(od / f"house_{hi:05d}_seed_{seed}.npz")
         print(f"house {hi} seed {seed}: {len(rgb)} frames {time.time() - t:.0f}s", flush=True)
     return 0
 
