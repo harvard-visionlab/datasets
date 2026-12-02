@@ -32,6 +32,10 @@ fixation fix_t, amp_deg, targets [x, y, z] m, kinds, ids) and render.json (per-w
 Random draws are seeded per (split, house, seed, policy name), so a walk renders identically in any job or subset.
 An empty-house render would replay these camera poses exactly (same body path, same yaw/pitch per frame).
 
+Goalwalks2 (render2; furnished): the same policies on the procthor-goalwalks2 plan (body, head yaw / pitch / roll,
+goals unchanged, 15 Hz); the eye rotates in the head, so limits and look-ahead are head-relative. See cmd_render2.
+    python -m procthor_routes.gaze render2 --houses-root <src> --plan <goalwalks2 plan> --split val --walks 3:1000 --out <dir>
+
 Index (CPU; trajectory-only tables for analysis, no RGB):
     python -m procthor_routes.gaze index --out <render dir> --index-out <dir>
 <dir>/trajectories_<policy>.npz and trajectories_none.npz (the goalwalks body path, no eye movements), arrays
@@ -158,13 +162,16 @@ class Gaze:
         self.recent, self.recent_pts = [], []; self.target = None; self.tid = None; self.kind = None
         self.room, self.goal_t = None, None                                     # set by the caller
         self.fix_end = -1.0; self.sacc = None; self.log = []
+        # the eye rotates in the HEAD: limits and the look-ahead fallback are relative to head yaw / pitch (deg). goalwalks:
+        # head = body heading, pitch 0; goalwalks2 (gaze2): the planned head yaw / pitch, frames at 15 Hz
+        self.hyaw, self.hpitch, self.dt = np.degrees(psi_u), np.zeros(len(psi_u)), DT_MS
 
     def cam(self, t):
         return np.array([self.pos[t, 0], thor.CAM_H, self.pos[t, 1]])
 
     def ok(self, t, P):
         yaw, pitch = look_at(self.cam(t), P)
-        return (abs(wrap_deg(yaw - math.degrees(self.psi[t]))) <= YAW_LIM and PITCH_LIM[0] <= pitch <= PITCH_LIM[1]
+        return (abs(wrap_deg(yaw - self.hyaw[t])) <= YAW_LIM and PITCH_LIM[0] <= pitch - self.hpitch[t] <= PITCH_LIM[1]
                 and np.linalg.norm(np.asarray(P) - self.cam(t)) > 0.6)
 
     def visible(self, P, frame):
@@ -307,13 +314,13 @@ class Gaze:
 
     def direction(self, t, frame):
         """Gaze (yaw, pitch) for frame t, given the last rendered eye frame (None at t = 0)."""
-        now = t * DT_MS; cam = self.cam(t)
+        now = t * self.dt; cam = self.cam(t); plim = (self.hpitch[t] + PITCH_LIM[0], self.hpitch[t] + PITCH_LIM[1])
         if self.sacc is not None and now >= self.sacc["t0"] + self.sacc["dur"]:
             self.sacc = None
         if self.sacc is None and (now >= self.fix_end or self.target is None or not self.ok(t, self.target)):
             c = self.choose(t, frame) if frame is not None else None
             if c is None and (self.target is None or not self.ok(t, self.target)):   # start / nothing valid: look ahead
-                h = self.psi[t]                                                  # 5 m straight ahead along the heading
+                h = math.radians(self.hyaw[t])                                   # 5 m straight ahead along the head yaw
                 P = self.cam(t) + 5.0 * np.array([math.sin(h), 0.0, math.cos(h)])   # (the path can turn back within 5 m)
                 A = 0.0 if frame is None else math.hypot(wrap_deg(look_at(cam, P)[0] - frame[1]), look_at(cam, P)[1] - frame[2])
                 c = ("ahead", P, 1.0, "ahead", A)
@@ -330,19 +337,19 @@ class Gaze:
                 prev = (frame[1], frame[2]) if frame is not None else look_at(cam, c[1])
                 oid, P, _, kind, A = c
                 # the saccade starts between frames (half a frame before this one), so its first frame already shows movement
-                self.sacc = dict(t0=now - DT_MS / 2, dur=21 + 2.2 * A, frm=prev) if frame is not None else None
+                self.sacc = dict(t0=now - self.dt / 2, dur=21 + 2.2 * A, frm=prev) if frame is not None else None
                 self.target, self.tid, self.kind = P, oid, kind
                 self.recent = (self.recent + [oid])[-3:]; self.recent_pts.append(P)
                 self.fix_end = (self.sacc["t0"] + self.sacc["dur"] if self.sacc else now) + self.rng.gamma(4.0, self.pol["fix_ms"] / 4.0)
                 self.log.append(dict(t=t, id=oid, kind=kind, amp_deg=round(A, 2), P=[round(float(x), 3) for x in P]))
             else:
-                self.fix_end = now + DT_MS                                       # keep fixating, retry next frame
+                self.fix_end = now + self.dt                                     # keep fixating, retry next frame
         ty, tp = look_at(cam, self.target)
         if self.sacc is not None:
             s = min_jerk(min(1.0, (now - self.sacc["t0"]) / self.sacc["dur"]))
             fy, fp = self.sacc["frm"]
-            return fy + s * wrap_deg(ty - fy), float(np.clip(fp + s * (tp - fp), *PITCH_LIM)), True
-        return ty, float(np.clip(tp, *PITCH_LIM)), False
+            return fy + s * wrap_deg(ty - fy), float(np.clip(fp + s * (tp - fp), *plim)), True
+        return ty, float(np.clip(tp, *plim)), False
 
 
 def rooms_of(pos_u, house) -> np.ndarray:
@@ -368,9 +375,13 @@ def walk_rng(split, hi, seed, pname):
     return np.random.default_rng([SPLIT_CODE[split], hi, seed, zlib.crc32(pname.encode())])
 
 
-def run_walk(shot, pos, psi, goals, gf, room, pname, rng):
-    """One walk under one policy. shot(t, yaw_deg, pitch_deg) -> (rgb, seg, depth, color_to_id)."""
+def run_walk(shot, pos, psi, goals, gf, room, pname, rng, head_yaw_deg=None, head_pitch_deg=None, dt_ms=DT_MS):
+    """One walk under one policy. shot(t, yaw_deg, pitch_deg) -> (rgb, seg, depth, color_to_id). Head defaults to the
+    body heading with pitch 0 (goalwalks); goalwalks2 passes its planned head yaw / pitch and 15 Hz frames."""
     N = len(pos); g = Gaze(pos, psi, goals, POLICIES[pname], rng, {}); g.room = room; g.goal_t = gf
+    if head_yaw_deg is not None:
+        g.hyaw, g.hpitch, g.dt = np.asarray(head_yaw_deg, float), np.asarray(head_pitch_deg, float), dt_ms
+    DT = g.dt
     eye = np.zeros((N, thor.H, thor.W, 3), np.uint8); yaw_g = np.zeros(N); pitch_g = np.zeros(N); sacc = np.zeros(N, bool)
     tid = np.full(N, -1); hits = []; frame = None
     for t in range(N):
@@ -383,15 +394,19 @@ def run_walk(shot, pos, psi, goals, gf, room, pname, rng):
             col = tuple(int(v) for v in seg[thor.H // 2, thor.W // 2, :3])
             hits.append(c2id.get(col) == L["id"])
     fix_frames = np.diff([L["t"] for L in g.log] + [N])
-    rel = np.array([wrap_deg(yaw_g[t] - math.degrees(psi[t])) for t in range(N)])
-    rec = dict(policy=pname, frames=N, dt_ms=round(DT_MS, 1), fixations=len(g.log),
-               fix_ms_mean=round(float(fix_frames.mean() * DT_MS), 1), fix_frames_median=float(np.median(fix_frames)),
+    rel = np.array([wrap_deg(yaw_g[t] - g.hyaw[t]) for t in range(N)]); relp = pitch_g - g.hpitch
+    rec = dict(policy=pname, frames=N, dt_ms=round(DT, 1), fixations=len(g.log),
+               fix_ms_mean=round(float(fix_frames.mean() * DT), 1), fix_frames_median=float(np.median(fix_frames)),
                amp_deg_median=round(float(np.median([L["amp_deg"] for L in g.log[1:]] or [0])), 2),
                kinds={k: sum(L["kind"] == k for L in g.log) for k in {L["kind"] for L in g.log}},
                object_hit_rate=round(float(np.mean(hits)), 3) if hits else None,
                max_abs_gaze_minus_heading=round(float(np.abs(rel).max()), 1),
+               eye_in_head_yaw_p99=round(float(np.percentile(np.abs(rel), 99)), 1),
+               frac_eye_in_head_over_lim=round(float(np.mean(np.abs(rel) > YAW_LIM)), 4),
+               eye_in_head_pitch_range=[round(float(relp.min()), 1), round(float(relp.max()), 1)],
                pitch_range=[round(float(pitch_g.min()), 1), round(float(pitch_g.max()), 1)], saccade_frames=int(sacc.sum()))
-    arrays = dict(eye=eye, pos_u=pos, psi_u=psi, yaw_deg=yaw_g, pitch_deg=pitch_g, saccade=sacc, fix_idx=tid,
+    arrays = dict(eye=eye, pos_u=pos, psi_u=psi, yaw_deg=yaw_g, pitch_deg=pitch_g, eye_in_head_deg=np.stack([rel, relp], -1),
+                  saccade=sacc, fix_idx=tid,
                   fix_t=np.array([L["t"] for L in g.log]), amp_deg=np.array([L.get("amp_deg", 0.0) for L in g.log]),
                   targets=np.array([L["P"] for L in g.log]), kinds=np.array([L["kind"] for L in g.log]),
                   ids=np.array([str(L["id"]) for L in g.log]))
@@ -407,11 +422,12 @@ def gaze_controller(scene):
     return c
 
 
-def shooter(c, cam_id, pos):
+def shooter(c, cam_id, pos, roll_deg=None):
+    """roll_deg: per-frame camera roll (goalwalks2 head roll; the eye keeps it, no torsion). Target geometry ignores roll."""
     def shot(t, yaw, pitch):
         ev = c.step(action="UpdateThirdPartyCamera", thirdPartyCameraId=cam_id,
                     position=dict(x=float(pos[t, 0]), y=thor.CAM_H, z=float(pos[t, 1])),
-                    rotation=dict(x=float(pitch), y=float(yaw), z=0.0))
+                    rotation=dict(x=float(pitch), y=float(yaw), z=0.0 if roll_deg is None else float(roll_deg[t])))
         return (ev.third_party_camera_frames[cam_id][..., :3].copy(), ev.third_party_instance_segmentation_frames[cam_id].copy(),
                 ev.third_party_depth_frames[cam_id].astype(np.float32).copy(), ev.color_to_object_id)
     return shot
@@ -480,6 +496,68 @@ def cmd_render(a) -> int:
     return 0
 
 
+GW2_DT_MS = 1000.0 / 15.0           # goalwalks2 frames: 15 Hz
+
+
+def cmd_render2(a) -> int:
+    """Gaze on procthor-goalwalks2 (furnished): body path, head yaw / pitch / roll and goals exactly as the goalwalks2 plan;
+    the eye rotates in the head under each policy (head-relative limits, 15 Hz). Walks as house:seed (--walks) or every
+    plannable walk of --houses. Per walk: <out>/<split>/house_XXXXX/seed_S_<policy>.npz, written via .tmp (resumable).
+    Arrays: eye uint8 [N,120,160,3] (the rendered camera); body pos_u [N,2], travel_u (rad); head yaw_u / pitch / roll
+    (rad, as goalwalks2); eye yaw_deg / pitch_deg (camera = eye-in-world, Unity deg, pitch > 0 down), eye_in_head_deg
+    [N,2] (yaw, pitch); saccade, fix_idx; fixations fix_t, amp_deg, targets, kinds, ids; habitat pos_h, cam_h (camera
+    heading), head_h (head heading); ego [N-1,4] = camera (dx, dy, dyaw, dpitch), ego_head [N-1,4] = goalwalks2 ego,
+    ego_body [N-1,3]; goal_frames; fps; policy params."""
+    from . import goalwalks2 as G2
+    from .goalwalks import parse_houses
+    houses = thor.load_split(a.houses_root, a.split); pols = a.policies.split(","); c = None
+    if a.walks:
+        items = [tuple(int(x) for x in it.split(":")) for it in a.walks.split(",")]
+    else:
+        items = [(hi, None) for hi in parse_houses(a.houses)]
+        if a.shard:
+            k, n = (int(x) for x in a.shard.split("/")); items = items[k::n]
+    for hi, want in items:
+        pf = a.plan / a.split / f"house_{hi:05d}" / "plan.npz"; od = a.out / a.split / f"house_{hi:05d}"
+        if not pf.exists():
+            print(f"house {hi}: no plan, skipped", flush=True); continue
+        z = np.load(pf); seeds = [int(x) for x in z["seeds"]]
+        js = [seeds.index(want)] if want is not None else range(len(seeds))
+        todo = [(j, p) for j in js for p in pols if not (od / f"seed_{seeds[j]}_{p}.npz").exists()]
+        if not todo:
+            continue
+        od.mkdir(parents=True, exist_ok=True); house = houses[hi]
+        if c is None:
+            c = gaze_controller(house)
+        else:
+            thor.reset(c, house)
+        thor.assert_agent_invisible(c, hi, "objects"); cam_id = thor.Camera(c).id
+        for j, pname in todo:
+            t0 = time.time(); seed = seeds[j]
+            pos, travel = z["pos_u"][j], z["psi_u"][j]; yaw, pitch, roll = z["yaw_u"][j], z["pitch"][j], z["roll"][j]
+            gfa = z["goal_frames"][j]; gf = gfa[gfa >= 0]; goals = pos[gf] if len(gf) else np.zeros((0, 2))
+            room = rooms_of(pos, house); shot = shooter(c, cam_id, pos, np.degrees(roll))
+            arrays, rec = run_walk(shot, pos, travel, goals, gf, room, pname, walk_rng(a.split, hi, seed, "gw2:" + pname),
+                                   head_yaw_deg=np.degrees(yaw), head_pitch_deg=np.degrees(pitch), dt_ms=GW2_DT_MS)
+            hb = np.array([thor.to_habitat(x, zz, math.degrees(q)) for (x, zz), q in zip(pos, yaw)])
+            bb = np.array([thor.to_habitat(x, zz, math.degrees(q)) for (x, zz), q in zip(pos, travel)])
+            eb = np.array([thor.to_habitat(x, zz, q)[2] for (x, zz), q in zip(pos, arrays["yaw_deg"])])
+            arrays.pop("psi_u")
+            tmp = od / f"seed_{seed}_{pname}.tmp.npz"
+            np.savez_compressed(tmp, **arrays, travel_u=travel, yaw_u=yaw, pitch=pitch, roll=roll, pos_h=hb[:, :2],
+                                cam_h=eb, head_h=hb[:, 2], ego=ego4(hb[:, :2], eb, arrays["pitch_deg"]),
+                                ego_head=G2.ego4(hb[:, :2], hb[:, 2], pitch),
+                                ego_body=G2.ego4(bb[:, :2], bb[:, 2], np.zeros(len(pos)))[:, :3], goal_frames=gfa,
+                                fps=G2.FPS, policy=json.dumps(dict(name=pname, **POLICIES[pname], yaw_lim=YAW_LIM,
+                                                                   pitch_lim=PITCH_LIM, a0=A0, dt_ms=GW2_DT_MS)))
+            tmp.rename(od / f"seed_{seed}_{pname}.npz")
+            rec = dict(split=a.split, house=hi, seed=seed, render_s=round(time.time() - t0, 1), **rec)
+            with open(a.out / f"render_{a.split}.jsonl", "a") as f:
+                f.write(json.dumps(rec) + "\n")
+            print(json.dumps(rec), flush=True)
+    return 0
+
+
 def ego4(pos_h, head_h, pitch_deg):
     """(dx_ego, dy_ego, dtheta_yaw, dpitch) between consecutive frames: the procthor-walks ego (step rotated into the
     PREVIOUS frame's yaw axes; forward = -dy, dtheta > 0 = left turn; m, m, rad) plus dpitch (rad, > 0 = further down)."""
@@ -531,6 +609,14 @@ def cmd_index(a) -> int:
 def main(argv=None) -> int:
     import sys
     argv = list(sys.argv[1:] if argv is None else argv)
+    if argv and argv[0] == "render2":
+        ap = argparse.ArgumentParser()
+        ap.add_argument("--houses-root", type=Path, required=True)
+        ap.add_argument("--plan", type=Path, required=True, help="goalwalks2 plan dir")
+        ap.add_argument("--split", required=True); ap.add_argument("--out", type=Path, required=True)
+        ap.add_argument("--walks", default="", help="house:seed,... (preview)"); ap.add_argument("--houses", default="")
+        ap.add_argument("--policies", default="objects_in,walker_in"); ap.add_argument("--shard", default="")
+        return cmd_render2(ap.parse_args(argv[1:]))
     if argv and argv[0] == "index":
         ap = argparse.ArgumentParser(); ap.add_argument("--out", type=Path, required=True, help="render dir")
         ap.add_argument("--index-out", type=Path, required=True); a = ap.parse_args(argv[1:])
