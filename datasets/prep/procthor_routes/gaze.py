@@ -302,11 +302,13 @@ class Gaze:
         ok = []
         for oid, P, w, kind in cands:
             ty, tp = look_at(cam, P); A = math.hypot(wrap_deg(ty - yaw), tp - pitch)
-            if A >= pol.get("a_min", 2.0) and A <= pol.get("a_max", 360.0) and self.ok(t, P):
+            t2 = min(t + math.ceil((21 + 2.2 * A) / self.dt), len(self.pos) - 1)   # still in range when the saccade lands
+            if A >= pol.get("a_min", 2.0) and A <= pol.get("a_max", 360.0) and self.ok(t, P) and self.ok(t2, P):
                 ok.append((oid, P, w * (1.0 if pol.get("a_target") else math.exp(-A / pol.get("a0", A0))), kind, A))
         if not ok and pol.get("a_target"):                                      # nothing in reach: jump A* to any surface
             for oid, P, w, kind in self._random(t, frame, A_fix=self.A_star, kind="scene"):
                 ty, tp = look_at(cam, P); ok.append((oid, P, 1.0, kind, math.hypot(wrap_deg(ty - yaw), tp - pitch)))
+        self.a_near = min((c_[4] for c_ in ok), default=None)                  # nearest eligible target (diagnostic)
         if not ok:
             return None
         w = np.array([c[2] for c in ok]); c = ok[self.rng.choice(len(ok), p=w / w.sum())]
@@ -317,7 +319,12 @@ class Gaze:
         now = t * self.dt; cam = self.cam(t); plim = (self.hpitch[t] + PITCH_LIM[0], self.hpitch[t] + PITCH_LIM[1])
         if self.sacc is not None and now >= self.sacc["t0"] + self.sacc["dur"]:
             self.sacc = None
-        if self.sacc is None and (now >= self.fix_end or self.target is None or not self.ok(t, self.target)):
+        # limits hold on EVERY frame (2026-12-02, George): a fixation (or a saccade) whose target leaves the head-relative
+        # limits ends at once with a saccade to a target in range; saccades run in eye-in-head coordinates (start = last
+        # frame's eye-in-head, end = the target's eye-in-head now), so every frame stays inside the limit box
+        lost = self.target is None or not self.ok(t, self.target)
+        if lost or (self.sacc is None and now >= self.fix_end):
+            cause = "start" if self.target is None else ("limit" if lost else "timer"); self.a_near = None
             c = self.choose(t, frame) if frame is not None else None
             if c is None and (self.target is None or not self.ok(t, self.target)):   # start / nothing valid: look ahead
                 h = math.radians(self.hyaw[t])                                   # 5 m straight ahead along the head yaw
@@ -337,18 +344,20 @@ class Gaze:
                 prev = (frame[1], frame[2]) if frame is not None else look_at(cam, c[1])
                 oid, P, _, kind, A = c
                 # the saccade starts between frames (half a frame before this one), so its first frame already shows movement
-                self.sacc = dict(t0=now - self.dt / 2, dur=21 + 2.2 * A, frm=prev) if frame is not None else None
+                frm = (wrap_deg(prev[0] - self.hyaw[t - 1]), prev[1] - self.hpitch[t - 1]) if t else None   # eye-in-head
+                self.sacc = dict(t0=now - self.dt / 2, dur=21 + 2.2 * A, frm=frm) if frame is not None else None
                 self.target, self.tid, self.kind = P, oid, kind
                 self.recent = (self.recent + [oid])[-3:]; self.recent_pts.append(P)
                 self.fix_end = (self.sacc["t0"] + self.sacc["dur"] if self.sacc else now) + self.rng.gamma(4.0, self.pol["fix_ms"] / 4.0)
-                self.log.append(dict(t=t, id=oid, kind=kind, amp_deg=round(A, 2), P=[round(float(x), 3) for x in P]))
+                self.log.append(dict(t=t, id=oid, kind=kind, amp_deg=round(A, 2), P=[round(float(x), 3) for x in P],
+                                     cause=cause, a_near=None if self.a_near is None else round(self.a_near, 2)))
             else:
                 self.fix_end = now + self.dt                                     # keep fixating, retry next frame
         ty, tp = look_at(cam, self.target)
         if self.sacc is not None:
             s = min_jerk(min(1.0, (now - self.sacc["t0"]) / self.sacc["dur"]))
-            fy, fp = self.sacc["frm"]
-            return fy + s * wrap_deg(ty - fy), float(np.clip(fp + s * (tp - fp), *plim)), True
+            fy, fp = self.sacc["frm"]; ry, rp = wrap_deg(ty - self.hyaw[t]), tp - self.hpitch[t]
+            return self.hyaw[t] + fy + s * (ry - fy), float(np.clip(self.hpitch[t] + fp + s * (rp - fp), *plim)), True
         return ty, float(np.clip(tp, *plim)), False
 
 
@@ -398,6 +407,10 @@ def run_walk(shot, pos, psi, goals, gf, room, pname, rng, head_yaw_deg=None, hea
     rec = dict(policy=pname, frames=N, dt_ms=round(DT, 1), fixations=len(g.log),
                fix_ms_mean=round(float(fix_frames.mean() * DT), 1), fix_frames_median=float(np.median(fix_frames)),
                amp_deg_median=round(float(np.median([L["amp_deg"] for L in g.log[1:]] or [0])), 2),
+               amp_deg_pct_10_25_50_75_90=[round(float(x), 1) for x in np.percentile([L["amp_deg"] for L in g.log[1:]] or [0], [10, 25, 50, 75, 90])],
+               causes={k: sum(L.get("cause") == k for L in g.log) for k in ("timer", "limit")},
+               amp_by_cause={k: round(float(np.median([L["amp_deg"] for L in g.log[1:] if L.get("cause") == k] or [np.nan])), 1) for k in ("timer", "limit")},
+               a_near_median=round(float(np.nanmedian([np.nan if L.get("a_near") is None else L["a_near"] for L in g.log[1:]] or [np.nan])), 1),
                kinds={k: sum(L["kind"] == k for L in g.log) for k in {L["kind"] for L in g.log}},
                object_hit_rate=round(float(np.mean(hits)), 3) if hits else None,
                max_abs_gaze_minus_heading=round(float(np.abs(rel).max()), 1),
@@ -409,6 +422,8 @@ def run_walk(shot, pos, psi, goals, gf, room, pname, rng, head_yaw_deg=None, hea
                   saccade=sacc, fix_idx=tid,
                   fix_t=np.array([L["t"] for L in g.log]), amp_deg=np.array([L.get("amp_deg", 0.0) for L in g.log]),
                   targets=np.array([L["P"] for L in g.log]), kinds=np.array([L["kind"] for L in g.log]),
+                  causes=np.array([L.get("cause", "") for L in g.log]),
+                  a_near=np.array([np.nan if L.get("a_near") is None else L["a_near"] for L in g.log]),
                   ids=np.array([str(L["id"]) for L in g.log]))
     return arrays, rec
 
