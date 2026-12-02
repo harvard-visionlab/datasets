@@ -231,9 +231,9 @@ def test_status_table_and_paths(env, capsys):
     assert "source      SLIPSTREAM_CACHE_DIR environment variable" in out
     assert "identity    -  (remote checks skipped)" in out
     # present entry, missing entry, remote unchecked
-    assert "imagenet10        val    jpeg      ✓" in out
-    assert "imagenet10        train  jpeg      ✗ missing" in out
-    assert "to fetch:   visionlab-datasets sync imagenet10 val yuv420" in out  # first missing entry
+    assert "imagenet10         val    jpeg      ✓" in out
+    assert "imagenet10         train  jpeg      ✗ missing" in out
+    assert "to fetch:   visionlab-datasets sync exploring-objects test original" in out  # first missing entry
     assert "registered but no remote caches yet: imagenette" in out
     assert "Local cache paths" in out
     assert str(env.root / "imagenet10-s256_l512-jpeg-val") in out
@@ -258,7 +258,7 @@ def test_status_remote_checks(env, capsys):
     assert "identity    ✓  arn:aws:iam::****:user/test" in out
     assert "read        ✓  s3://visionlab-datasets/slipstream-cache/" in out
     assert "✓  847.8 MB" in out  # 889_000_000 bytes
-    assert len(env.listed) == 18  # every registered (split, fmt)
+    assert len(env.listed) == 20  # every registered (split, fmt)
 
 
 def test_status_no_credentials_is_a_problem(env, capsys):
@@ -277,7 +277,7 @@ def test_status_json(env, capsys):
     assert data["visionlab_datasets_version"] == cli.__version__
     assert data["cache"]["path"] == str(env.root)
     assert data["aliases"] == {"in10": "imagenet10", "in100": "imagenet100", "in1k": "imagenet1k", "in100_s292": "imagenet100_s292"}
-    assert {d["dataset"] for d in data["datasets"]} == {"imagenet10", "imagenet100", "imagenet100_s292", "imagenet1k"}
+    assert {d["dataset"] for d in data["datasets"]} == {"exploring-objects", "imagenet10", "imagenet100", "imagenet100_s292", "imagenet1k"}
     assert data["datasets_without_caches"] == ["imagenette"]
 
 
@@ -538,7 +538,7 @@ def test_status_reports_culled_dir_as_empty(env, capsys):
     rc = cli.main(["status", "--no-remote"])
     out = capsys.readouterr().out
     assert rc == 0
-    assert "imagenet10        val    jpeg      ✗ empty dir" in out
+    assert "imagenet10         val    jpeg      ✗ empty dir" in out
     assert "1 cache dir(s) exist without manifest.json" in out
 
 
@@ -579,7 +579,7 @@ def test_status_detects_inflight_download(env, capsys, monkeypatch):
     monkeypatch.setattr(OptimizedCache, "check_integrity", staticmethod(lambda p: (False, ["missing: image.bin"])))
     cli.main(["status", "--no-remote"])
     out = capsys.readouterr().out
-    assert "imagenet100       train  yuv420    ⚠ downloading" in out
+    assert "imagenet100        train  yuv420    ⚠ downloading" in out
     assert "download in progress: image.bin (2.0 KB so far)" in out
     assert "missing: image.bin" not in out
 

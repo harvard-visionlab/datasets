@@ -40,3 +40,13 @@ def test_imagenet_original_registered():
 
     for name, cache in (("imagenet1k", "imagenet1k-original-val"), ("imagenet100", "imagenet100-original-val")):
         assert get_config(name).remote_cache[("val", "original")].endswith(f"/{name}/{cache}")
+
+
+def test_exploring_objects_config():
+    """72 original JPEGs, one test store under both fmt names; the fMRI file is listed with its checksum."""
+    from datasets.registry import get_config
+    cfg = get_config("exploring-objects")
+    assert cfg.num_classes == 0 and set(cfg.remote_cache) == {("test", "original"), ("test", "jpeg")}
+    assert len(set(cfg.remote_cache.values())) == 1 and cfg.metadata["num_test"] == 72
+    f = cfg.metadata["files"]["fmri_sectors"]
+    assert f["url"].startswith("s3://visionlab-datasets/") and len(f["sha256"]) == 64

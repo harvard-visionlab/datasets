@@ -2,6 +2,15 @@
 
 All notable changes to this project are documented here.
 
+## [0.29.0] - 2026-12-01
+
+### Added
+- exploring-objects: the 72 object images of Konkle & Alvarez's object-exploration fMRI study, the original 500x500
+  JPEG bytes (no resize / re-encode), one `test` split, no labels. Fields image, index, filename, name; sorted by
+  filename (= the fMRI file's `conditions` order). `fmt` "original" and "jpeg" name the same store. The study's fMRI
+  sector betas (.mat) are a private file listed in `metadata["files"]["fmri_sectors"]` (url, bytes, sha256). Card
+  `cards/exploring-objects.md`; prep `prep/exploring_objects.py`.
+
 ## [0.28.0] - 2026-12-01
 
 ### Added

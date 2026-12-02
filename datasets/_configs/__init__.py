@@ -9,3 +9,4 @@ from . import procthor_walks
 from . import procthor_routes
 from . import procthor_goalwalks
 from . import procthor_goalwalks2
+from . import exploring_objects
