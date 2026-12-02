@@ -243,6 +243,23 @@ def test_procthor_goalwalks_configs(name):
         assert len(m["stats"][part]["mean"]) == len(m["stats"][part]["std"]) == 3
 
 
+def test_procthor_goalwalks2_config():
+    """procthor-goalwalks layout + pitches: 4-DoF ego stats whose first 3 columns are the 3-DoF ones; 211 dropped."""
+    cfg = get_config("procthor-goalwalks2-objects"); gw = get_config("procthor-goalwalks-objects")
+    assert cfg.is_video and set(cfg.splits) == {"v1", "rtq-r160"} and not cfg.subsets
+    assert set(cfg.stores) == {("h264", "160x120", None)} and set(cfg.stores[("h264", "160x120", None)]) == {"train", "val", "test"}
+    m = cfg.metadata
+    assert m["num_train"] + m["num_val"] + m["num_test"] == m["num_records"] == 24_000 - 211
+    for k in ("num_frames", "window", "fps_convention", "default_split_version"):
+        assert m[k] == gw.metadata[k]
+    assert m["capture_hz"] == 15
+    s = m["stats"]
+    assert len(s["rgb"]["mean"]) == len(s["rgb"]["std"]) == 3
+    assert len(s["egomotion_4dof"]["mean"]) == len(s["egomotion_4dof"]["std"]) == 4
+    assert tuple(s["egomotion"]["mean"]) == tuple(s["egomotion_4dof"]["mean"][:3])
+    assert tuple(s["egomotion"]["std"]) == tuple(s["egomotion_4dof"]["std"][:3])
+
+
 def test_store_part_picks_folder_store():
     parts = {"train": "s3://b/x-train", "val": "s3://b/x-val", "test": "s3://b/x-test"}
     split = pd.DataFrame({"clip_id": ["train/h0/s0", "train/h1/s0", "val/h2/s0", "test/h3/s0", "val/h4/s0"],

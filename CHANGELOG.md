@@ -2,6 +2,20 @@
 
 All notable changes to this project are documented here.
 
+## [0.28.0] - 2026-12-01
+
+### Added
+- procthor-goalwalks2-objects: 23,789 head-camera walks through the procthor-walks houses (furnished only), simulated
+  at 15 Hz to move like SpatialVID's walking videos. Steady pace (median 1.07 m/s), smooth turns, goals 3–25 m with
+  inhibition of return and off-path waypoints, a head that looks around the travel direction (yaw SD 15°), slight
+  pitch and roll. procthor-goalwalks layout (same houses, seeds, store layout `-h264-160x120-{train,val,test}`, encoding,
+  windows, split tables v1 / rtq-r160) plus a per-record `pitches` field (float32[1000], rad, + = down). 211
+  unplannable walks absent (`splits/dropped.json`). Metadata: `capture_hz` 15 (container and `fps` stay at the nominal
+  30), `stats.egomotion` (3-DoF, procthor-walks convention) and `stats.egomotion_4dof` (+ dpitch). Records add
+  coverage, retrace, speed_med_mps, goals, door_crossings, pitch range. Every store verified (poses and pitches
+  exact, PSNR 42.7 dB mean). Card `cards/procthor-goalwalks2.md`; prep `prep/procthor_routes/goalwalks2.py`,
+  `goalwalks2_build.py`. Private S3, lab_storage master, shared netscratch.
+
 ## [0.27.0] - 2026-11-29
 
 ### Added
