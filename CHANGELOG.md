@@ -2,6 +2,21 @@
 
 All notable changes to this project are documented here.
 
+## [0.30.0] - 2026-12-04
+
+### Added
+- procthor-goalwalks2-gaze-objects: the 23,789 procthor-goalwalks2-objects walks (same houses, seeds, splits, head
+  and body poses, store layout) seen through a simulated eye (policy `objects_in`): fixations on visible objects
+  (Gamma durations, mean 300 ms; weight √area·exp(−A/12°), A ≥ 2°; inhibition of return over 3), minimum-jerk
+  saccades, eye-in-head limits yaw ±40° / pitch −20..+50° enforced on every frame (0 frames over). Video and
+  `headings`/`pitches` = the eye camera; extra fields `head_headings`, `head_pitches`, `head_rolls`, `body_headings`
+  (travel direction), `eye_in_head` (rad, yaw + = LEFT, pitch + = down), `saccade`, `fixation_idx`. Fixation table
+  (3.48 M rows) at `metadata["files"]["fixations"]`. Stats: `egomotion`/`egomotion_4dof` (eye camera),
+  `egomotion_head_4dof` (= goalwalks2's), `egomotion_body`. Saccade amplitude median 24°, 19 % limit-forced. Every
+  store verified (arrays equal the render; head poses equal goalwalks2; PSNR 42.3 dB mean). Card
+  `cards/procthor-goalwalks2-gaze.md`; prep `prep/procthor_routes/gaze.py` (render2), `goalwalks2_gaze_build.py`.
+  Private S3, lab_storage master, shared netscratch.
+
 ## [0.29.0] - 2026-12-01
 
 ### Added

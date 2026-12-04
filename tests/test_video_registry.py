@@ -260,6 +260,24 @@ def test_procthor_goalwalks2_config():
     assert tuple(s["egomotion"]["std"]) == tuple(s["egomotion_4dof"]["std"][:3])
 
 
+def test_procthor_goalwalks2_gaze_config():
+    """goalwalks2 layout; camera = eye; head ego stats = goalwalks2's ego stats; fixations side file listed."""
+    cfg = get_config("procthor-goalwalks2-gaze-objects"); gw2 = get_config("procthor-goalwalks2-objects")
+    assert cfg.is_video and set(cfg.splits) == set(gw2.splits) and not cfg.subsets
+    assert set(cfg.stores) == {("h264", "160x120", None)} and set(cfg.stores[("h264", "160x120", None)]) == {"train", "val", "test"}
+    m = cfg.metadata
+    for k in ("num_records", "num_train", "num_val", "num_test", "num_frames", "window", "fps_convention",
+              "capture_hz", "default_split_version"):
+        assert m[k] == gw2.metadata[k]
+    s = m["stats"]
+    assert tuple(s["egomotion"]["mean"]) == tuple(s["egomotion_4dof"]["mean"][:3])
+    assert tuple(s["egomotion"]["std"]) == tuple(s["egomotion_4dof"]["std"][:3])
+    assert s["egomotion_head_4dof"] == gw2.metadata["stats"]["egomotion_4dof"]     # same head poses as goalwalks2
+    assert len(s["egomotion_body"]["mean"]) == len(s["egomotion_body"]["std"]) == 3
+    f = m["files"]["fixations"]
+    assert f["url"].endswith(f"{cfg.name}/index/fixations.parquet") and f["bytes"] > 0 and len(f["sha256"]) == 64
+
+
 def test_store_part_picks_folder_store():
     parts = {"train": "s3://b/x-train", "val": "s3://b/x-val", "test": "s3://b/x-test"}
     split = pd.DataFrame({"clip_id": ["train/h0/s0", "train/h1/s0", "val/h2/s0", "test/h3/s0", "val/h4/s0"],
