@@ -1,9 +1,10 @@
-"""procthor-goalwalks2-gaze-objects stores from the gaze render (gaze.py render2, policy objects_in): the walks of
-procthor-goalwalks2-objects (same records, order, clip_ids, splits) seen through a moving EYE. The record schema keeps
+"""procthor-goalwalks2-gaze-objects (--variant goalwalks2, default; gaze.py render2) and procthor-goalwalks-gaze-objects
+(--variant goalwalks; gaze.py render) stores, policy objects_in: the walks of the base dataset (procthor-goalwalks2-objects
+/ procthor-goalwalks-objects: same records, order, clip_ids, splits) seen through a moving EYE. The record schema keeps
 goalwalks2's fields with the camera's meaning (video = eye camera; headings / pitches = camera = eye), so goalwalks2
 loaders work unchanged, and adds head, body and eye-in-head fields. datasets env (slipstream, av, torchcodec).
 
-    python -m datasets.prep.procthor_routes.goalwalks2_gaze_build index  --render <R> --work <W> [--workers 16]
+    python -m datasets.prep.procthor_routes.goalwalks2_gaze_build [--variant goalwalks] index --render <R> --work <W>
     python -m datasets.prep.procthor_routes.goalwalks2_gaze_build encode --work <W> --folder train --store-root <ST>
     python -m datasets.prep.procthor_routes.goalwalks2_gaze_build verify --work <W> --folder train --store-root <ST>
     python -m datasets.prep.procthor_routes.goalwalks2_gaze_build publish --work <W> --folder train --store-root <ST>
@@ -19,7 +20,9 @@ Fields: video (eye frames; procthor_walks.common.encode_walk), positions float32
 float32[1000], eye_in_head float32[1000,2] = (wrap(headings - head_headings), pitches - head_pitches) rad (+ yaw = eye
 left of head, + pitch = down), saccade bool[1000], fixation_idx int16[1000], fps, num_frames, duration_s.
 verify: mp4 metadata of every record, every float/bool/int field of EVERY record equals the render (float32), PSNR of
-random 61-frame windows; checks that positions / head fields equal procthor-goalwalks2-objects' records.
+random 61-frame windows; checks that positions / head fields equal the base dataset's records.
+goalwalks variant: the goalwalks camera has no separate head, so head_headings = body_headings = goalwalks' headings
+(the planned body heading), head_pitches = head_rolls = 0; one frame = gaze.DT_MS = 88.5 ms (0.115 m at 1.3 m/s).
 """
 from __future__ import annotations
 
@@ -36,14 +39,28 @@ import numpy as np
 import pandas as pd
 
 from ..procthor_walks.common import ENCODE, FPS, H, N_STEPS, W, encode_walk, software_versions
-from .goalwalks2_build import CAPTURE_HZ, FOLDERS
+from .goalwalks2_build import FOLDERS
 from .goalwalks2_build import store_name as gw2_store
 from .goalwalks_build import LAB_BASE, LEN_WINDOW, S3_BASE, _psnr, ego
+from .goalwalks_build import store_name as gw_store
 
-DATASET = "procthor-goalwalks2-gaze-objects"
-GW2 = "procthor-goalwalks2-objects"
 POLICY = "objects_in"
 YAW_LIM, PITCH_LIM = 40.0, (-20.0, 50.0)
+VARIANTS = {   # dataset, base dataset, base store name, frames per second of simulated time, base fields to match exactly
+    "goalwalks2": dict(dataset="procthor-goalwalks2-gaze-objects", base="procthor-goalwalks2-objects", base_store=gw2_store,
+                       hz=15.0, same=(("positions", "positions"), ("head_headings", "headings"), ("head_pitches", "pitches")),
+                       source="procthor_routes.gaze render2 (objects_in) on procthor-goalwalks2 plans"),
+    "goalwalks": dict(dataset="procthor-goalwalks-gaze-objects", base="procthor-goalwalks-objects",
+                      base_store=lambda f: gw_store("objects", f), hz=1000.0 / (0.115 / 1.3 * 1000),
+                      same=(("positions", "positions"), ("head_headings", "headings")),
+                      source="procthor_routes.gaze render (objects_in) on procthor-goalwalks plans"),
+}
+V = VARIANTS["goalwalks2"]; DATASET = V["dataset"]; CAPTURE_HZ = V["hz"]
+
+
+def use(variant: str) -> None:
+    global V, DATASET, CAPTURE_HZ
+    V = VARIANTS[variant]; DATASET = V["dataset"]; CAPTURE_HZ = V["hz"]
 
 
 def store_name(folder: str) -> str:
@@ -55,19 +72,25 @@ def wrap(a):
 
 
 def fields_of(z) -> dict[str, np.ndarray]:
-    """Record arrays (float32 etc.) from a render2 npz."""
+    """Record arrays (float32 etc.) from a render2 npz (goalwalks2) or a render npz (goalwalks: no travel_u / cam_h)."""
     from .thor import to_habitat
-    body = np.array([to_habitat(x, zz, math.degrees(q))[2] for (x, zz), q in zip(z["pos_u"], z["travel_u"])])
-    cam_h = z["cam_h"].astype(np.float32); head_h = z["head_h"].astype(np.float32)
-    pitch = np.radians(z["pitch_deg"]).astype(np.float32); hp = z["pitch"].astype(np.float32)
+    if "cam_h" in z:
+        body = np.array([to_habitat(x, zz, math.degrees(q))[2] for (x, zz), q in zip(z["pos_u"], z["travel_u"])])
+        cam_h = z["cam_h"].astype(np.float32); head_h = z["head_h"].astype(np.float32)
+        hp = z["pitch"].astype(np.float32); roll = z["roll"].astype(np.float32)
+    else:                                                                  # goalwalks: head = body = planned heading
+        cam_h = np.array([to_habitat(x, zz, q)[2] for (x, zz), q in zip(z["pos_u"], z["yaw_deg"])]).astype(np.float32)
+        head_h = z["head_h"].astype(np.float32); body = head_h
+        hp = roll = np.zeros(N_STEPS, np.float32)
+    pitch = np.radians(z["pitch_deg"]).astype(np.float32)
     eih = np.stack([wrap(cam_h.astype(np.float64) - head_h), pitch.astype(np.float64) - hp], -1).astype(np.float32)
     return {"positions": z["pos_h"].astype(np.float32), "headings": cam_h, "pitches": pitch, "head_headings": head_h,
-            "head_pitches": hp, "head_rolls": z["roll"].astype(np.float32), "body_headings": body.astype(np.float32),
+            "head_pitches": hp, "head_rolls": roll, "body_headings": np.asarray(body).astype(np.float32),
             "eye_in_head": eih, "saccade": z["saccade"].astype(bool), "fixation_idx": z["fix_idx"].astype(np.int16)}
 
 
 def _scan(args) -> dict:
-    clip_id, path, folder = args
+    clip_id, path, folder, hz = args
     z = np.load(path); rgb = z["eye"]
     if rgb.shape != (N_STEPS, H, W, 3):
         raise ValueError(f"{path}: {rgb.shape}")
@@ -80,7 +103,7 @@ def _scan(args) -> dict:
     fix_frames = np.diff(np.r_[z["fix_t"], N_STEPS])
     over = int((np.abs(eih[:, 0]) > YAW_LIM + 1e-3).sum() + ((eih[:, 1] < PITCH_LIM[0] - 1e-3) | (eih[:, 1] > PITCH_LIM[1] + 1e-3)).sum())
     row = dict(clip_id=clip_id, src_path=str(path), policy=POLICY, fixations=len(z["fix_t"]),
-               fix_ms_mean=float(fix_frames.mean() * 1000 / CAPTURE_HZ), saccade_frames=int(z["saccade"].sum()),
+               fix_ms_mean=float(fix_frames.mean() * 1000 / hz), saccade_frames=int(z["saccade"].sum()),
                amp_deg_median=float(np.median(amp)) if len(amp) else 0.0, share_limit_forced=float(np.mean(causes[1:] == "limit")) if len(amp) else 0.0,
                eye_in_head_max_abs_yaw_deg=float(np.abs(eih[:, 0]).max()), eye_in_head_pitch_min_deg=float(eih[:, 1].min()),
                eye_in_head_pitch_max_deg=float(eih[:, 1].max()), frames_over_limit=over, mean_brightness=float(x.mean()))
@@ -95,12 +118,12 @@ def _scan(args) -> dict:
 
 
 def cmd_index(a) -> int:
-    rec = pd.concat([pd.read_parquet(LAB_BASE / gw2_store(f) / "records.parquet") for f in FOLDERS]).reset_index(drop=True)
+    rec = pd.concat([pd.read_parquet(LAB_BASE / V["base_store"](f) / "records.parquet") for f in FOLDERS]).reset_index(drop=True)
     paths = [a.render / r.folder / r.house / f"seed_{r.seed}_{POLICY}.npz" for r in rec.itertuples()]
     miss = [str(p) for p in paths if not p.exists()]
     if miss:
         sys.exit(f"{len(miss)} walks not rendered, e.g. {miss[:3]}")
-    jobs = list(zip(rec["clip_id"], paths, rec["folder"]))
+    jobs = [(c, p, f, CAPTURE_HZ) for c, p, f in zip(rec["clip_id"], paths, rec["folder"])]
     print(f"scanning {len(jobs)} walks, {a.workers} workers", flush=True)
     rows, fxs = [], []; n, s1, s2 = 0, np.zeros(3), np.zeros(3); acc = [[0, 0.0, 0.0] for _ in range(3)]
     with ProcessPoolExecutor(a.workers) as ex:
@@ -122,7 +145,7 @@ def cmd_index(a) -> int:
     pd.concat(fxs, ignore_index=True).to_parquet(out / "index" / "fixations.parquet", index=False)
     if (out / "splits").exists():
         shutil.rmtree(out / "splits")
-    shutil.copytree(LAB_BASE / GW2 / "splits", out / "splits")
+    shutil.copytree(LAB_BASE / V["base"] / "splits", out / "splits")
     mean = s1 / n
 
     def ms(q):
@@ -191,7 +214,7 @@ def cmd_encode(a) -> int:
     fx[fx["clip_id"].isin(set(rec["clip_id"]))].to_parquet(store / "fixations.parquet", index=False)
     vbytes = sum(p.stat().st_size for p in store.glob("video*") if p.is_file())
     sm = dict(dataset=DATASET, store=store.name, folder=a.folder, num_records=len(rec), cell="objects", policy=POLICY,
-              source="procthor_routes.gaze render2 (objects_in) on procthor-goalwalks2 plans", encode=ENCODE,
+              source=V["source"], encode=ENCODE,
               capture_hz=CAPTURE_HZ, fields=FIELD_TYPES, software=software_versions(), video_bytes=vbytes,
               encode_seconds=round(time.perf_counter() - t), built=time.strftime("%Y-%m-%dT%H:%M:%S"))
     (store / "store_manifest.json").write_text(json.dumps(sm, indent=1))
@@ -206,10 +229,10 @@ def cmd_verify(a) -> int:
     from torchcodec.decoders import VideoDecoder
     store = a.store_root / store_name(a.folder)
     cache = OptimizedCache.load(store, verbose=False); rec = pd.read_parquet(store / "records.parquet")
-    gw = OptimizedCache.load(LAB_BASE / gw2_store(a.folder), verbose=False)
-    fails = [] if len(cache) == len(rec) == len(gw) else [f"store {len(cache)}, records {len(rec)}, goalwalks2 {len(gw)}"]
-    if rec["clip_id"].tolist() != pd.read_parquet(LAB_BASE / gw2_store(a.folder) / "records.parquet")["clip_id"].tolist():
-        fails.append("clip_ids / order differ from procthor-goalwalks2-objects")
+    base = LAB_BASE / V["base_store"](a.folder); gw = OptimizedCache.load(base, verbose=False)
+    fails = [] if len(cache) == len(rec) == len(gw) else [f"store {len(cache)}, records {len(rec)}, base {len(gw)}"]
+    if rec["clip_id"].tolist() != pd.read_parquet(base / "records.parquet")["clip_id"].tolist():
+        fails.append(f"clip_ids / order differ from {V['base']}")
 
     def read(c, k, i):
         out = c.fields[k].load_batch(np.array([i], dtype=np.int64), parallel=False)
@@ -227,9 +250,9 @@ def cmd_verify(a) -> int:
         for k in ARRAYS[1:]:
             if read(cache, k, i)["data"][0].tobytes() != f[k].tobytes():
                 return f"record {i}: {k} differs from the render"
-        for k, k2 in (("positions", "positions"), ("head_headings", "headings"), ("head_pitches", "pitches")):
+        for k, k2 in V["same"]:
             if read(cache, k, i)["data"][0].tobytes() != read(gw, k2, i)["data"][0].tobytes():
-                return f"record {i}: {k} differs from {GW2} {k2}"
+                return f"record {i}: {k} differs from {V['base']} {k2}"
         return None
 
     with ThreadPoolExecutor(a.threads) as ex:
@@ -262,6 +285,7 @@ def cmd_publish(a) -> int:
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--variant", choices=sorted(VARIANTS), default="goalwalks2")
     sub = ap.add_subparsers(dest="cmd", required=True)
     i = sub.add_parser("index"); i.add_argument("--render", type=Path, required=True); i.add_argument("--work", type=Path, required=True)
     i.add_argument("--workers", type=int, default=16)
@@ -270,7 +294,7 @@ def main(argv=None) -> int:
         p.add_argument("--folder", choices=FOLDERS, required=True); p.add_argument("--store-root", type=Path, required=True)
         p.add_argument("--workers", type=int, default=16); p.add_argument("--threads", type=int, default=16)
         p.add_argument("--windows", type=int, default=256); p.add_argument("--s5cmd", default="s5cmd"); p.add_argument("--dry-run", action="store_true")
-    a = ap.parse_args(argv)
+    a = ap.parse_args(argv); use(a.variant)
     return {"index": cmd_index, "encode": cmd_encode, "verify": cmd_verify, "publish": cmd_publish}[a.cmd](a)
 
 
