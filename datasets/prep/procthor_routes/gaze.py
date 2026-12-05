@@ -90,7 +90,18 @@ POLICIES = {
     "objects_mid": dict(fix_ms=300, p_path=0.0, p_goal=0.0, a_target=17.5, a_sig=0.35, recentre=True, dirs=DIRS),
     "walker_mid": dict(fix_ms=300, p_path=0.35, p_goal=0.25, a_target=17.5, a_sig=0.35, recentre=True, dirs=DIRS),
     "random_mid": dict(fix_ms=300, random=True, amp_median=17.5, amp_sig=0.35, a_min=2.0, recentre=True, dirs=DIRS),
+    # nav (2026-12-05, tjepa-redux / George: views that carry room layout). Each saccade draws a target TYPE from `mix`;
+    # if that type has no eligible target, the next types are tried in order of their weight, and "ahead" only when none
+    # has one. Types: path = floor point on the planned path path_d m ahead; doorway = the next room change on the path
+    # (opening centre, 1.0 m) or a door the path passes; obstacle = the point of a visible object (not flat wall items)
+    # nearest the path ahead, if within obs_lat m of it; junction = a wall-floor boundary pixel within jct_lat m of the
+    # path ahead (else any within jct_d m); object = objects_in without flat wall items (NOFIX). Amplitude prior as
+    # objects_in (weight x exp(-A / 12 deg), A >= 2 deg) within each type: what is looked at changes, not saccade size.
+    "nav": dict(fix_ms=300, erode=2, nav=True, mix=(("path", 0.35), ("obstacle", 0.20), ("doorway", 0.15),
+                                                    ("junction", 0.15), ("object", 0.15)),
+                path_d=(1.0, 4.0), obs_lat=1.0, obs_ahead=(0.5, 6.0), jct_lat=1.5, jct_d=6.0),
 }
+NOFIX = ("painting", "window", "poster", "mirror", "wall_decor")      # flat wall items: never nav targets (doors are)
 
 
 def basis(yaw, pitch):
@@ -120,6 +131,13 @@ def backproject(cam, yaw, pitch, i, j, depth):
     f, r, u = basis(yaw, pitch)
     x = (j + 0.5 - thor.W / 2) / F; y = (thor.H / 2 - (i + 0.5)) / F
     return cam + depth * (f + x * r + y * u)
+
+
+def backproject_many(cam, yaw, pitch, ii, jj, depth):
+    """backproject for arrays of pixels: [n, 3] world points."""
+    f, r, u = basis(yaw, pitch)
+    x = (np.asarray(jj) + 0.5 - thor.W / 2) / F; y = (thor.H / 2 - (np.asarray(ii) + 0.5)) / F
+    return cam + np.asarray(depth, float)[:, None] * (f + x[:, None] * r + y[:, None] * u)
 
 
 def interior(mask, depth=2):
@@ -240,6 +258,104 @@ class Gaze:
                 return [("goal", P, 1.0, "goal")]
         return []
 
+    def _ahead_pts(self, t, d0, d1):
+        """Planned path points d0..d1 m ahead of frame t, [k, 2] (x, z)."""
+        k = np.nonzero((self.s >= self.s[t] + d0) & (self.s <= self.s[t] + d1))[0]
+        return self.pos[k]
+
+    def _nav_objects(self, t, frame, near_path):
+        """Visible objects other than flat wall items. near_path: the object's pixel nearest the path ahead, kept if
+        within obs_lat m of it (obstacles / furniture edges along the route); else the interior pixel nearest the
+        centroid (objects_in)."""
+        cam, yaw, pitch, rgb, seg, dep = frame
+        flat = seg[..., :3].reshape(-1, 3); cols, inv, cnt = np.unique(flat, axis=0, return_inverse=True, return_counts=True)
+        inv = inv.reshape(thor.H, thor.W); cands = []; pts = self._ahead_pts(t, *self.pol["obs_ahead"]) if near_path else None
+        if near_path and not len(pts):
+            return []
+        for k, (col, n) in enumerate(zip(cols, cnt)):
+            oid = self.c2id.get(tuple(int(v) for v in col))
+            if (n < 12 or oid is None or oid.lower().startswith(STRUCT) or oid.lower().startswith(NOFIX)
+                    or oid in self.recent[-3:]):
+                continue
+            ii, jj = np.nonzero(interior(inv == k, self.pol.get("erode", 2)))
+            if near_path:
+                P = backproject_many(cam, yaw, pitch, ii, jj, dep[ii, jj])
+                d = np.min(np.linalg.norm(P[:, None, [0, 2]] - pts[None], axis=-1), 1); m = int(np.argmin(d))
+                if d[m] <= self.pol["obs_lat"]:
+                    cands.append((oid, P[m], math.sqrt(n), "obstacle"))
+            else:
+                ci, cj = (inv == k).nonzero(); m = int(np.argmin((ii - ci.mean()) ** 2 + (jj - cj.mean()) ** 2))
+                cands.append((oid, backproject(cam, yaw, pitch, ii[m], jj[m], float(dep[ii[m], jj[m]])), math.sqrt(n), "object"))
+        return cands
+
+    def _junction(self, t, frame):
+        """Wall-floor boundary: floor pixels with a wall pixel directly above (one candidate, near the path if possible)."""
+        cam, yaw, pitch, rgb, seg, dep = frame
+        cols, inv = np.unique(seg[..., :3].reshape(-1, 3), axis=0, return_inverse=True)
+        names = [str(self.c2id.get(tuple(int(v) for v in c), "")).lower() for c in cols]
+        isw = np.array([n.startswith("wall") for n in names]); isf = np.array([n.startswith(("floor", "room")) for n in names])
+        inv = inv.reshape(thor.H, thor.W); wall, floor = isw[inv], isf[inv]
+        jm = np.zeros_like(wall); jm[1:] = floor[1:] & wall[:-1]
+        ii, jj = np.nonzero(jm)
+        if not len(ii):
+            return []
+        P = backproject_many(cam, yaw, pitch, ii, jj, dep[ii, jj])
+        dist = np.linalg.norm(P - cam, axis=1); keep = dist <= self.pol["jct_d"]
+        pts = self._ahead_pts(t, 0.5, self.pol["jct_d"])
+        if len(pts):
+            lat = np.min(np.linalg.norm(P[:, None, [0, 2]] - pts[None], axis=-1), 1)
+            if (keep & (lat <= self.pol["jct_lat"])).any():
+                keep &= lat <= self.pol["jct_lat"]
+        sel = np.nonzero(keep)[0]
+        if not len(sel):
+            return []
+        cands = []
+        for m in self.rng.choice(sel, size=min(8, len(sel)), replace=False):   # a few, the amplitude prior picks
+            cands.append(("junction", P[m], 1.0, "junction"))
+        return cands
+
+    def _doorway_nav(self, t, frame):
+        """The next room change on the path within 6 m (opening centre, 1.0 m), else a visible door object the path
+        passes within 1 m of (its pixel nearest the path)."""
+        ahead = np.nonzero((self.s > self.s[t]) & (self.s < self.s[t] + 6.0))[0]
+        for k in ahead:
+            if self.room[k] != self.room[t] and self.room[k] >= 0:
+                P = np.array([self.pos[k, 0], 1.0, self.pos[k, 1]])
+                if self.visible(P, frame):
+                    return [("doorway", P, 1.0, "doorway")]
+                break
+        return [(o, P, w, "doorway") for o, P, w, _ in self._nav_objects(t, frame, True) if str(o).lower().startswith("door")]
+
+    def _nav(self, t, frame):
+        """Draw a type from `mix`; types without an eligible target pass to the next draw (without replacement)."""
+        cam, yaw, pitch = frame[:3]
+        types = [k for k, _ in self.pol["mix"]]; w = np.array([q for _, q in self.pol["mix"]], float)
+        while w.sum() > 0:
+            k = int(self.rng.choice(len(types), p=w / w.sum())); w[k] = 0.0; typ = types[k]
+            if typ == "path":
+                d0, d1 = self.pol["path_d"]; d = self.rng.uniform(d0, d1); j = int(np.searchsorted(self.s, self.s[t] + d))
+                cands = []
+                if j < len(self.pos):
+                    P = np.array([self.pos[j, 0], 0.0, self.pos[j, 1]])
+                    cands = [("path", P, 1.0, "path")] if self.visible(P, frame) else []
+            elif typ == "obstacle":
+                cands = [c for c in self._nav_objects(t, frame, True) if not str(c[0]).lower().startswith("door")]
+            elif typ == "doorway":
+                cands = self._doorway_nav(t, frame)
+            elif typ == "junction":
+                cands = self._junction(t, frame)
+            else:
+                cands = self._nav_objects(t, frame, False)
+            ok = []
+            for oid, P, wq, kind in cands:
+                ty, tp = look_at(cam, P); A = math.hypot(wrap_deg(ty - yaw), tp - pitch)
+                t2 = min(t + math.ceil((21 + 2.2 * A) / self.dt), len(self.pos) - 1)
+                if A >= 2.0 and self.ok(t, P) and self.ok(t2, P):
+                    ok.append((oid, P, wq * math.exp(-A / A0), kind, A))
+            if ok:
+                return ok
+        return []
+
     def _saliency(self, t, frame):
         cam, yaw, pitch, rgb, seg, dep = frame
         sal = spectral_residual(rgb)
@@ -287,6 +403,12 @@ class Gaze:
         pol = self.pol
         if pol.get("a_target"):
             self.A_star = float(self.rng.lognormal(math.log(pol["a_target"]), pol["a_sig"]))
+        if pol.get("nav"):
+            ok = self._nav(t, frame); self.a_near = min((c_[4] for c_ in ok), default=None)
+            if not ok:
+                return None
+            w = np.array([c_[2] for c_ in ok])
+            return ok[self.rng.choice(len(ok), p=w / w.sum())]
         if pol.get("saliency"):
             cands = self._saliency(t, frame)
         elif pol.get("random"):
