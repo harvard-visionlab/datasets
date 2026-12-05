@@ -2,6 +2,21 @@
 
 All notable changes to this project are documented here.
 
+## [0.31.0] - 2026-12-05
+
+### Added
+- procthor-goalwalks-gaze-objects: the 23,968 procthor-goalwalks-objects walks (same houses, seeds, splits, body
+  path, store layout) seen through the procthor-goalwalks2-gaze eye (policy `objects_in`, same limits, same record
+  schema and fixation table). goalwalks has no separate head: `head_headings` = `body_headings` = goalwalks'
+  headings, `head_pitches` = `head_rolls` = 0; one frame = 88.5 ms (`metadata["frame_ms"]`, `capture_hz` 11.3).
+  Saccade amplitude median 33°, 46 % limit-forced; 0 frames over the limits. Every store verified (arrays equal the
+  render; positions and head headings equal goalwalks; PSNR 42.2 dB mean). Card `cards/procthor-goalwalks-gaze.md`;
+  prep `goalwalks2_gaze_build.py --variant goalwalks`. Private S3, lab_storage master, shared netscratch.
+
+### Changed
+- procthor-goalwalks2-gaze card: targets include doors, windows and wall art; doors, paintings and windows take 34 %
+  of object fixations; fixated points are a median 3.2 m away.
+
 ## [0.30.0] - 2026-12-04
 
 ### Added

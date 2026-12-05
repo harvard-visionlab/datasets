@@ -278,6 +278,24 @@ def test_procthor_goalwalks2_gaze_config():
     assert f["url"].endswith(f"{cfg.name}/index/fixations.parquet") and f["bytes"] > 0 and len(f["sha256"]) == 64
 
 
+def test_procthor_goalwalks_gaze_config():
+    """goalwalks layout + goalwalks2-gaze schema; head = body = goalwalks' ego (dpitch 0)."""
+    cfg = get_config("procthor-goalwalks-gaze-objects"); gw = get_config("procthor-goalwalks-objects")
+    g2 = get_config("procthor-goalwalks2-gaze-objects")
+    assert cfg.is_video and set(cfg.splits) == set(gw.splits) and not cfg.subsets
+    m = cfg.metadata
+    for k in ("num_records", "num_train", "num_val", "num_test", "num_frames", "window", "fps_convention", "default_split_version"):
+        assert m[k] == gw.metadata[k]
+    assert set(m["stats"]) == set(g2.metadata["stats"]) and m["eye_in_head_limits_deg"] == g2.metadata["eye_in_head_limits_deg"]
+    s = m["stats"]
+    assert tuple(s["egomotion"]["mean"]) == tuple(s["egomotion_4dof"]["mean"][:3])
+    assert s["egomotion_head_4dof"]["mean"][3] == s["egomotion_head_4dof"]["std"][3] == 0.0
+    assert s["egomotion_body"]["mean"] == pytest.approx(gw.metadata["stats"]["egomotion"]["mean"], abs=1e-9)
+    assert s["egomotion_body"]["std"] == pytest.approx(gw.metadata["stats"]["egomotion"]["std"], abs=1e-9)
+    assert m["capture_hz"] == pytest.approx(11.304, abs=1e-3)
+    assert m["files"]["fixations"]["url"].endswith(f"{cfg.name}/index/fixations.parquet")
+
+
 def test_store_part_picks_folder_store():
     parts = {"train": "s3://b/x-train", "val": "s3://b/x-val", "test": "s3://b/x-test"}
     split = pd.DataFrame({"clip_id": ["train/h0/s0", "train/h1/s0", "val/h2/s0", "test/h3/s0", "val/h4/s0"],

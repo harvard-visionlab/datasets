@@ -24,7 +24,7 @@ The head pose at every frame is goalwalks2's. On top of it, a simple model of hu
 | --- | --- |
 | fixation | the eye locks onto a 3-D point in the scene and stays on it exactly while the head moves (perfect stabilisation) |
 | fixation duration | Gamma-distributed (shape 4), mean 300 ms |
-| target choice (`objects_in`) | visible objects only, sampled from pixels inside each object's mask (2-pixel erosion, so not on edges); weight √(visible area) × exp(−A/12°), where A is the saccade amplitude; amplitudes below 2° are not chosen |
+| target choice (`objects_in`) | visible AI2-THOR objects, including doors, windows and wall art (not walls, floors or ceilings), sampled from pixels inside each object's mask (2-pixel erosion, so not on edges); weight √(visible area) × exp(−A/12°), where A is the saccade amplitude; amplitudes below 2° are not chosen |
 | inhibition of return | the last 3 targets are not chosen again |
 | saccade | minimum-jerk path, duration 21 + 2.2·A ms (a 20° saccade lasts 65 ms, about one frame) |
 | eye-in-head limits | yaw ±40°, pitch −20° (up) to +50° (down), checked on every frame |
@@ -159,7 +159,12 @@ sharp bends (see above).
   (verify: 256 random 61-frame windows per store). Every record's arrays equal the render, and its positions, head
   headings and head pitches equal procthor-goalwalks2-objects exactly.
 - **A simple eye.** Fixations are perfectly stable (no drift, tremor or microsaccades), there are no smooth-pursuit
-  phases separate from stabilisation, blinks, or vergence. Targets are objects only: no walls, floors, people or text.
+  phases separate from stabilisation, blinks, or vergence. Targets are AI2-THOR objects only: no walls, floors,
+  people or text.
+- **A third of fixations land on flat things on the walls.** Doors (13.6 % of object fixations), paintings
+  (12.5 %) and windows (7.5 %) together take 34 %; window fixations land on the view outside (median 20 m). Next
+  come dressers (9.2 %), dining tables, chairs, beds and TVs. Fixated points are a median 3.2 m away (10–90 %:
+  1.6–6.6 m); 2 % are within 1 m, 20 % within 2 m. Look the categories up in the fixation table (`target_id`).
 - **Saccades are large** (median 24°), for the reasons above. Sparse rooms push amplitudes up; filter on
   `amp_deg_median` or `n_objects` if this matters.
 - **Everything else is goalwalks2's**: steady pace, no head bob, retracing in small houses, more turning than real
