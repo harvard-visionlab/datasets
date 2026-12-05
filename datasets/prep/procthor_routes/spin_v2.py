@@ -50,19 +50,19 @@ ARR = {
     "A": [("Dresser", "Dresser_413_1", 5.75, 4.3, 270),        # x=6 wall, 3.0 m
           ("Bed", "Bed_13", 3.6, 1.1, 0),                     # headboard on z=0 wall, 2.0 m
           ("ShelvingUnit", "Shelving_Unit_324_1", 5.55, 0.35, 315),   # corner, 3.7 m
-          ("ArmChair", "Armchair_230_1", 4.5, 2.4, 240),       # 1.6 m
+          ("ArmChair", "Armchair_230_1", 4.6, 2.9, 240),       # 1.6 m
           ("Chair", "RoboTHOR_office_chair_volmar", 1.9, 2.2, 45),   # 1.4 m
-          ("Fridge", "Fridge_19", 5.6, 2.2, 270),              # x=6 wall, 2.7 m
+          ("Fridge", "Fridge_19", 5.6, 1.6, 270),              # x=6 wall, 2.9 m
           ("Painting", "Wall_Decor_Painting_1V", 5.98, 4.3, 270),     # above the dresser
           ("HousePlant", None, 1.0, 0.5, 45)],                # 3.2 m
     "B": [("Sofa", "Sofa_221_1", 5.5, 3.2, 270),               # x=6 wall, 2.5 m
-          ("DiningTable", None, 2.4, 1.3, 0),                 # 1.8 m
-          ("Chair", None, 2.4, 0.55, 0),                      # 2.5 m
+          ("DiningTable", None, 2.3, 1.1, 0),                 # 2.0 m
+          ("Chair", None, 1.3, 2.4, 45),                      # 1.8 m
           ("Desk", "Desk_323_1", 4.6, 0.4, 0),                # z=0 wall, 3.1 m
           ("TVStand", None, 5.6, 5.2, 225),                   # corner-ish, 3.4 m
           ("GarbageCan", None, 4.2, 1.9, 0),                  # 1.6 m
           ("Painting", "Wall_Decor_Photo_2", 3.0, 0.02, 0),   # z=0 wall, 3.0 m
-          ("ArmChair", None, 1.2, 1.3, 45)],                  # 2.5 m
+          ("ArmChair", None, 0.6, 0.6, 45)],                  # 3.4 m
 }
 
 
@@ -184,12 +184,22 @@ def preview_rooms(r, sq, A, out):
     return meta
 
 
-def preview_objects(r, sq, A, out, target_frac=0.45):
+def preview_objects(r, sq, A, out, target_frac=0.35):
     S = 10.0; grey = sq.material("PureWhite", (0.55, 0.55, 0.55))
     base = sq.make_square_house(S, grey, sq.material("PureWhite", (0.45, 0.45, 0.45)), sq.material("PureWhite"))
     rows, meta = [], []
     for cat in D2_CATS:
-        aid = first_asset(cat, A); o = obj(cat, aid, S / 2, S / 2, 0, A); h = copy.deepcopy(base); h["objects"] = [o]
+        for aid in sorted(k for k, v in A.items() if v["category"] == cat):   # first asset RandomizeMaterials changes
+            o = obj(cat, aid, S / 2, S / 2, 0, A); h = copy.deepcopy(base); h["objects"] = [o]; r.reset(h)
+            yaw, pitch = look((S / 2, S / 2 + 2.25), (S / 2, A[aid]["boundingBox"]["y"] / 2, S / 2))
+            im0, seg, c2id = r.shot(S / 2, S / 2 + 2.25, yaw, pitch); m = mask(seg, c2id, o["id"]); mus = []
+            for _ in range(3):
+                r.step(action="RandomizeMaterials"); im = r.shot(S / 2, S / 2 + 2.25, yaw, pitch)[0]
+                mus.append(np.abs(im[m].astype(float).mean(0) - im0[m].astype(float).mean(0)).max() if m.any() else 0)
+            if max(mus) > 12:
+                break
+            print(f"{cat}: {aid} not changed by RandomizeMaterials, next asset", flush=True)
+        o = obj(cat, aid, S / 2, S / 2, 0, A); h = copy.deepcopy(base); h["objects"] = [o]
         r.reset(h); bb = A[aid]["boundingBox"]; ctr = (S / 2, bb["y"] / 2, S / 2)
 
         def views(d):
