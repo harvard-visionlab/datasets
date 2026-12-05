@@ -90,16 +90,31 @@ POLICIES = {
     "objects_mid": dict(fix_ms=300, p_path=0.0, p_goal=0.0, a_target=17.5, a_sig=0.35, recentre=True, dirs=DIRS),
     "walker_mid": dict(fix_ms=300, p_path=0.35, p_goal=0.25, a_target=17.5, a_sig=0.35, recentre=True, dirs=DIRS),
     "random_mid": dict(fix_ms=300, random=True, amp_median=17.5, amp_sig=0.35, a_min=2.0, recentre=True, dirs=DIRS),
-    # nav (2026-12-05, tjepa-redux / George: views that carry room layout). Each saccade draws a target TYPE from `mix`;
-    # if that type has no eligible target, the next types are tried in order of their weight, and "ahead" only when none
-    # has one. Types: path = floor point on the planned path path_d m ahead; doorway = the next room change on the path
-    # (opening centre, 1.0 m) or a door the path passes; obstacle = the point of a visible object (not flat wall items)
-    # nearest the path ahead, if within obs_lat m of it; junction = a wall-floor boundary pixel within jct_lat m of the
-    # path ahead (else any within jct_d m); object = objects_in without flat wall items (NOFIX). Amplitude prior as
-    # objects_in (weight x exp(-A / 12 deg), A >= 2 deg) within each type: what is looked at changes, not saccade size.
-    "nav": dict(fix_ms=300, erode=2, nav=True, mix=(("path", 0.35), ("obstacle", 0.20), ("doorway", 0.15),
-                                                    ("junction", 0.15), ("object", 0.15)),
-                path_d=(1.0, 4.0), obs_lat=1.0, obs_ahead=(0.5, 6.0), jct_lat=1.5, jct_d=6.0),
+    # nav (2026-12-05, tjepa-redux / George: views that carry room layout; mix from the locomotion-gaze literature, see
+    # the policy note). Each saccade draws a target TYPE from `mix`; a type with no eligible target passes to the next draw
+    # (without replacement), and "ahead" only when none has one. Types:
+    #   path      floor point on the planned path path_d m ahead (~1.5 s look-ahead; Matthis et al. 2018)
+    #   travel    path point travel_d m ahead at 1.0 m, else the surface straight along the walking direction ("travel
+    #             fixation": Patla & Vickers 2003; Hollands et al. 2002)
+    #   doorway   the next room change on the path within 6 m (opening centre, 1.0 m), else a door the path passes; weight
+    #             x turn_boost while a room change is within turn_d m (gaze goes to the goal before a turn: Hollands et al.
+    #             2002, Grasso et al. 1998)
+    #   obstacle  the point of a visible object (not flat wall items) nearest the path ahead, if within obs_lat m of it
+    #             (Patla & Vickers 1997)
+    #   junction  a wall-floor boundary pixel within jct_lat m of the path ahead, else any within jct_d m (walls: Hessels
+    #             et al. 2020)
+    #   object    objects_in without flat wall items (NOFIX)
+    # nav: amplitude prior as objects_in (weight x exp(-A / 12 deg), A >= 2 deg): what is looked at changes, not saccade
+    # size. nav_small: human walking amplitudes (wanted A* ~ lognormal, median 5 deg; Dowiasch et al. 2015 median 4 deg,
+    # Matthis et al. 2022 mean 4 deg): weight x exp(-|A - A*| / 3 deg); nothing eligible -> jump A* to any surface ("scene")
+    "nav": dict(fix_ms=300, erode=2, nav=True,
+                mix=(("path", 0.25), ("travel", 0.25), ("doorway", 0.15), ("obstacle", 0.15), ("junction", 0.10), ("object", 0.10)),
+                path_d=(1.5, 3.0), travel_d=(4.0, 8.0), turn_d=2.5, turn_boost=4.0, obs_lat=1.0, obs_ahead=(0.5, 6.0),
+                jct_lat=1.5, jct_d=6.0),
+    "nav_small": dict(fix_ms=300, erode=2, nav=True,
+                      mix=(("path", 0.25), ("travel", 0.25), ("doorway", 0.15), ("obstacle", 0.15), ("junction", 0.10), ("object", 0.10)),
+                      path_d=(1.5, 3.0), travel_d=(4.0, 8.0), turn_d=2.5, turn_boost=4.0, obs_lat=1.0, obs_ahead=(0.5, 6.0),
+                      jct_lat=1.5, jct_d=6.0, a_target=5.0, a_sig=0.6, a_min=1.0, recentre=True, dirs=DIRS),
 }
 NOFIX = ("painting", "window", "poster", "mirror", "wall_decor")      # flat wall items: never nav targets (doors are)
 
@@ -330,6 +345,9 @@ class Gaze:
         """Draw a type from `mix`; types without an eligible target pass to the next draw (without replacement)."""
         cam, yaw, pitch = frame[:3]
         types = [k for k, _ in self.pol["mix"]]; w = np.array([q for _, q in self.pol["mix"]], float)
+        ahead = np.nonzero((self.s > self.s[t]) & (self.s < self.s[t] + self.pol["turn_d"]))[0]
+        if any(self.room[k] != self.room[t] and self.room[k] >= 0 for k in ahead):   # about to change room: look at the door
+            w[types.index("doorway")] *= self.pol["turn_boost"]
         while w.sum() > 0:
             k = int(self.rng.choice(len(types), p=w / w.sum())); w[k] = 0.0; typ = types[k]
             if typ == "path":
@@ -338,6 +356,16 @@ class Gaze:
                 if j < len(self.pos):
                     P = np.array([self.pos[j, 0], 0.0, self.pos[j, 1]])
                     cands = [("path", P, 1.0, "path")] if self.visible(P, frame) else []
+            elif typ == "travel":
+                d = self.rng.uniform(*self.pol["travel_d"]); j = int(np.searchsorted(self.s, self.s[t] + d)); cands = []
+                if j < len(self.pos):
+                    P = np.array([self.pos[j, 0], 1.0, self.pos[j, 1]])
+                    cands = [("travel", P, 1.0, "travel")] if self.visible(P, frame) else []
+                if not cands:                                                   # the surface along the walking direction
+                    h = self.psi[t]; ij = project(cam, yaw, pitch, cam + np.array([math.sin(h), 0.0, math.cos(h)]))
+                    if ij is not None and 0 <= round(ij[0]) < thor.H and 0 <= round(ij[1]) < thor.W:
+                        i_, j_ = int(round(ij[0])), int(round(ij[1]))
+                        cands = [("travel", backproject(cam, yaw, pitch, i_, j_, float(frame[5][i_, j_])), 1.0, "travel")]
             elif typ == "obstacle":
                 cands = [c for c in self._nav_objects(t, frame, True) if not str(c[0]).lower().startswith("door")]
             elif typ == "doorway":
@@ -350,10 +378,15 @@ class Gaze:
             for oid, P, wq, kind in cands:
                 ty, tp = look_at(cam, P); A = math.hypot(wrap_deg(ty - yaw), tp - pitch)
                 t2 = min(t + math.ceil((21 + 2.2 * A) / self.dt), len(self.pos) - 1)
-                if A >= 2.0 and self.ok(t, P) and self.ok(t2, P):
-                    ok.append((oid, P, wq * math.exp(-A / A0), kind, A))
+                near = not self.pol.get("a_target") or abs(A - self.A_star) <= max(4.0, 0.75 * self.A_star)
+                if A >= self.pol.get("a_min", 2.0) and near and self.ok(t, P) and self.ok(t2, P):
+                    aw = math.exp(-abs(A - self.A_star) / 3.0) if self.pol.get("a_target") else math.exp(-A / A0)
+                    ok.append((oid, P, wq * aw, kind, A))
             if ok:
                 return ok
+        if self.pol.get("a_target"):                                            # nothing eligible: jump A* to any surface
+            return [(o, P, 1.0, k, math.hypot(wrap_deg(look_at(cam, P)[0] - yaw), look_at(cam, P)[1] - pitch))
+                    for o, P, _, k in self._random(t, frame, A_fix=self.A_star, kind="scene")]
         return []
 
     def _saliency(self, t, frame):
