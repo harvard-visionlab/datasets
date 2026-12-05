@@ -125,7 +125,14 @@ class R:
         self.cam = None
 
     def reset(self, house):
-        self.c.reset(scene=house); self.c.step(action="PausePhysicsAutoSim"); self.cam = None
+        self.c.reset(scene=house); self.c.step(action="PausePhysicsAutoSim"); self.cam = None; self.wh = None
+        self.res(*getattr(self, "want", (W, H)))                    # size after reset is not trusted: set it again
+
+    def res(self, w, h):
+        """Render size of later shots (scene and materials kept: ChangeResolution, no reset)."""
+        self.want = (w, h)
+        if getattr(self, "wh", None) != (w, h):
+            self.step(action="ChangeResolution", x=int(w), y=int(h)); self.wh = (w, h)
 
     def step(self, **a):
         ev = self.c.step(**a)
@@ -140,6 +147,12 @@ class R:
             self.cam = len(ev.third_party_camera_frames) - 1
         else:
             ev = self.c.step(action="UpdateThirdPartyCamera", thirdPartyCameraId=self.cam, position=pos, rotation=rot)
+        want = getattr(self, "want", (W, H))
+        if ev.third_party_camera_frames[self.cam].shape[:2] != (want[1], want[0]):          # camera kept its old size
+            ev = self.c.step(action="AddThirdPartyCamera", position=pos, rotation=rot, fieldOfView=VFOV)
+            self.cam = len(ev.third_party_camera_frames) - 1
+            if ev.third_party_camera_frames[self.cam].shape[:2] != (want[1], want[0]):
+                raise RuntimeError(f"frame {ev.third_party_camera_frames[self.cam].shape} != {want}")
         return (ev.third_party_camera_frames[self.cam][..., :3].copy(),
                 ev.third_party_instance_segmentation_frames[self.cam][..., :3].copy(), ev.color_to_object_id)
 
@@ -158,6 +171,7 @@ def look(cam_xz, target):
 
 
 def sheet(rows, scale=2, gap=4):
+    H, W = rows[0][0].shape[:2]
     nc = max(len(r) for r in rows); out = np.full((len(rows) * (H * scale + gap), nc * (W * scale + gap), 3), 255, np.uint8)
     for i, r in enumerate(rows):
         for j, im in enumerate(r):
@@ -277,6 +291,7 @@ SPIN_YAWS = np.arange(45, 226)                                   # 181 yaws, 1 d
 N_ASSETS = 5
 SMALL = ("Chair", "Dresser")                                     # may come to 1.2 m
 RGB_MIN, AB_MIN, TRIES = 12.0, 8.0, 25
+SIZES = {"": (160, 120), "_168x224": (224, 168)}                 # part / file suffix -> (W, H); same 4:3, same FOV
 
 
 def lab(rgb):
@@ -300,9 +315,10 @@ def write_part(path, frames, meta: dict, masks=None, attrs=None):
     import h5py
     tmp = Path(str(path) + ".tmp")
     with h5py.File(tmp, "w") as f:
-        f.create_dataset("frames", data=np.asarray(frames, np.uint8), compression="gzip", compression_opts=4, chunks=(1, H, W, 3))
+        fr = np.asarray(frames, np.uint8); h, w = fr.shape[1:3]
+        f.create_dataset("frames", data=fr, compression="gzip", compression_opts=4, chunks=(1, h, w, 3))
         if masks is not None:
-            f.create_dataset("masks", data=np.asarray(masks, bool), compression="gzip", compression_opts=4, chunks=(1, H, W))
+            f.create_dataset("masks", data=np.asarray(masks, bool), compression="gzip", compression_opts=4, chunks=(1, h, w))
         for k, v in meta.items():
             v = np.asarray(v)
             f.create_dataset(k, data=v.astype("S128") if v.dtype.kind in "UO" else v)
@@ -311,7 +327,7 @@ def write_part(path, frames, meta: dict, masks=None, attrs=None):
     tmp.rename(path)
 
 
-def render_rooms(r, sq, A, arr, out):
+def render_rooms(r, sq, A, arr, out, suf=""):
     walls, mats, floor, ceil = walls_palette(sq); objs = [] if arr == "empty" else arrangement(arr, A)
     fr, meta = [], {k: [] for k in ("wall_idx", "wall", "wall_kind", "yaw")}
     for i, (w, wm) in enumerate(zip(walls, mats)):
@@ -322,15 +338,15 @@ def render_rooms(r, sq, A, arr, out):
             meta["wall_kind"].append("paint" if w["name"] == "PureWhite" else "texture")
         if i % 20 == 0:
             print(f"rooms {arr}: wall {i + 1}/{len(walls)}", flush=True)
-    write_part(out / f"rooms_{arr}.h5", fr, meta, attrs={"arrangement": arr, "objects": objs})
+    write_part(out / f"rooms_{arr}{suf}.h5", fr, meta, attrs={"arrangement": arr, "objects": objs})
 
 
 def render_objects(r, sq, A, out, target_frac=0.35):
     S = 10.0; grey = sq.material("PureWhite", (0.55, 0.55, 0.55))
     base = sq.make_square_house(S, grey, sq.material("PureWhite", (0.45, 0.45, 0.45)), sq.material("PureWhite"))
-    fr, mk, log = [], [], []
-    meta = {k: [] for k in ("category", "asset", "variant", "view_deg", "distance_m", "cam_pitch_deg", "mask_mean_rgb",
-                            "mask_mean_lab", "mask_px", "mask_equal_v0", "variant_attempts", "variant_distinct")}
+    keys = ("category", "asset", "variant", "view_deg", "distance_m", "cam_pitch_deg", "mask_mean_rgb", "mask_mean_lab", "mask_px",
+            "mask_equal_v0", "variant_attempts", "variant_distinct")
+    fr = {s: [] for s in SIZES}; mk = {s: [] for s in SIZES}; meta = {s: {k: [] for k in keys} for s in SIZES}; log = []
 
     def place(aid):
         o = obj(A[aid]["category"], aid, S / 2, S / 2, 0, A); h = copy.deepcopy(base); h["objects"] = [o]; r.reset(h)
@@ -365,8 +381,9 @@ def render_objects(r, sq, A, out, target_frac=0.35):
             log.append(f"{cat}: no usable asset, category dropped"); print(log[-1], flush=True); continue
         for aid, frac in chosen:
             d = float(np.clip(2.25 * frac / target_frac, 1.2 if cat in SMALL else 1.5, 3.0))
-            o = place(aid); yaw, pitch = cam(aid, d); prev, ref_masks = [], {}
+            o = place(aid); yaw, pitch = cam(aid, d); prev, ref_masks = [], {s: {} for s in SIZES}
             for vi in range(4):
+                r.res(*SIZES[""])
                 for att in range(1, (1 if vi == 0 else TRIES) + 1):
                     r.step(action="ResetMaterials" if vi == 0 else "RandomizeMaterials"); turn(o, 0)
                     im, seg, c2id = r.shot(S / 2, S / 2 + d, yaw, pitch); m = mask(seg, c2id, o["id"])
@@ -375,61 +392,74 @@ def render_objects(r, sq, A, out, target_frac=0.35):
                     if ok or vi == 0:
                         break
                 prev.append((mu, L))
-                for v in VIEWS:
-                    turn(o, v); im, seg, c2id = r.shot(S / 2, S / 2 + d, yaw, pitch); m = mask(seg, c2id, o["id"])
-                    if vi == 0:
-                        ref_masks[v] = m
-                    mu_v = im[m].astype(float).mean(0) if m.any() else np.zeros(3)
-                    fr.append(im); mk.append(m)
-                    for k, val in (("category", cat), ("asset", aid), ("variant", vi), ("view_deg", v), ("distance_m", d),
-                                   ("cam_pitch_deg", pitch), ("mask_mean_rgb", mu_v), ("mask_mean_lab", lab(mu_v)),
-                                   ("mask_px", int(m.sum())), ("mask_equal_v0", bool((m == ref_masks[v]).all())),
-                                   ("variant_attempts", att), ("variant_distinct", bool(ok or vi == 0))):
-                        meta[k].append(val)
-            print(f"objects {cat} {aid}: d={d:.2f} m", flush=True)
-    write_part(out / "objects.h5", fr, meta, masks=mk, attrs={"selection_log": log, "views": "object yaw in place, camera fixed",
-                                                              "distinct": f"rgb L2 > {RGB_MIN} and Lab a*b* > {AB_MIN} vs every earlier variant (view 0)"})
+                for suf, wh in SIZES.items():                     # the same draw at every size (no re-randomising)
+                    r.res(*wh)
+                    for v in VIEWS:
+                        turn(o, v); im, seg, c2id = r.shot(S / 2, S / 2 + d, yaw, pitch); m = mask(seg, c2id, o["id"])
+                        if vi == 0:
+                            ref_masks[suf][v] = m
+                        mu_v = im[m].astype(float).mean(0) if m.any() else np.zeros(3)
+                        fr[suf].append(im); mk[suf].append(m)
+                        for k, val in (("category", cat), ("asset", aid), ("variant", vi), ("view_deg", v), ("distance_m", d),
+                                       ("cam_pitch_deg", pitch), ("mask_mean_rgb", mu_v), ("mask_mean_lab", lab(mu_v)),
+                                       ("mask_px", int(m.sum())), ("mask_equal_v0", bool((m == ref_masks[suf][v]).all())),
+                                       ("variant_attempts", att), ("variant_distinct", bool(ok or vi == 0))):
+                            meta[suf][k].append(val)
+            r.res(*SIZES[""]); print(f"objects {cat} {aid}: d={d:.2f} m", flush=True)
+    for suf in SIZES:
+        write_part(out / f"objects{suf}.h5", fr[suf], meta[suf], masks=mk[suf],
+                   attrs={"selection_log": log, "views": "object yaw in place, camera fixed", "sizes": "every variant rendered at "
+                          "160x120 and 224x168 in the same session (ChangeResolution, no re-randomising): files pair image by image",
+                          "distinct": f"rgb L2 > {RGB_MIN} and Lab a*b* > {AB_MIN} vs every earlier variant (view 0, 160x120)"})
 
 
 def render_flat(r, sq, A, out):
     S = 6.0; wm = sq.material("PureWhite", (0.6, 0.6, 0.6))
     base = sq.make_square_house(S, wm, sq.material("DarkWoodFloors"), sq.material("PureWhite"))
-    fr, mk = [], []; meta = {k: [] for k in ("kind", "asset", "variant", "view_deg", "mask_iou_v0", "mask_mean_rgb", "mask_mean_lab")}
-    ref = {}
+    keys = ("kind", "asset", "variant", "view_deg", "mask_iou_v0", "mask_mean_rgb", "mask_mean_lab")
+    fr = {s: [] for s in SIZES}; mk = {s: [] for s in SIZES}; meta = {s: {k: [] for k in keys} for s in SIZES}
+    ref = {s: {} for s in SIZES}
+
+    def rec(suf, im, m, ref_m, kind, aid, vi, v):
+        mu = im[m].astype(float).mean(0); fr[suf].append(im); mk[suf].append(m)
+        for k, val in (("kind", kind), ("asset", aid), ("variant", vi), ("view_deg", v),
+                       ("mask_iou_v0", float((m & ref_m).sum() / max((m | ref_m).sum(), 1))), ("mask_mean_rgb", mu), ("mask_mean_lab", lab(mu))):
+            meta[suf][k].append(val)
     for vi, aid in enumerate(FLAT_PAINTINGS):
         o = obj("Painting", aid, S - 0.02, S / 2, 270, A, y=1.6); h = copy.deepcopy(base); h["objects"] = [o]; r.reset(h)
-        for v in (0, 20, 40, 60):
-            cx, cz = S - 0.02 - 1.75 * math.cos(math.radians(v)), S / 2 + 1.75 * math.sin(math.radians(v))
-            yaw, pitch = look((cx, cz), (S - 0.02, 1.6, S / 2)); im, seg, c2id = r.shot(cx, cz, yaw, pitch); m = mask(seg, c2id, o["id"])
-            ref.setdefault(v, m); mu = im[m].astype(float).mean(0)
-            fr.append(im); mk.append(m)
-            for k, val in (("kind", "painting"), ("asset", aid), ("variant", vi), ("view_deg", v),
-                           ("mask_iou_v0", float((m & ref[v]).sum() / max((m | ref[v]).sum(), 1))), ("mask_mean_rgb", mu), ("mask_mean_lab", lab(mu))):
-                meta[k].append(val)
+        for suf, wh in SIZES.items():
+            r.res(*wh)
+            for v in (0, 20, 40, 60):
+                cx, cz = S - 0.02 - 1.75 * math.cos(math.radians(v)), S / 2 + 1.75 * math.sin(math.radians(v))
+                yaw, pitch = look((cx, cz), (S - 0.02, 1.6, S / 2)); im, seg, c2id = r.shot(cx, cz, yaw, pitch); m = mask(seg, c2id, o["id"])
+                ref[suf].setdefault(v, m); rec(suf, im, m, ref[suf][v], "painting", aid, vi, v)
+        r.res(*SIZES[""])
     wid = f"wall|1|{S:.2f}|{S:.2f}|{S:.2f}|{0:.2f}"; eid = f"wall|exterior|{S:.2f}|{S:.2f}|{S:.2f}|{0:.2f}"
     dA = A["Doorway_6"]["boundingBox"]; along = S / 2
     door = {"id": "door|1|1", "room0": "room|1", "room1": "room|1", "wall0": wid, "wall1": eid, "assetId": "Doorway_6",
             "openable": True, "openness": 0,
             "holePolygon": [{"x": along - dA["x"] / 2, "y": 0, "z": 0}, {"x": along + dA["x"] / 2, "y": dA["y"], "z": 0}],
             "assetPosition": {"x": along, "y": dA["y"] / 2, "z": 0}}
-    h = copy.deepcopy(base); h["doors"] = [door]; r.reset(h); m0 = None
+    h = copy.deepcopy(base); h["doors"] = [door]; r.reset(h); m0 = {}
     for vi in range(4):
-        r.step(action="ResetMaterials" if vi == 0 else "RandomizeMaterials")
-        yaw, pitch = look((S - 2.0, S / 2), (S, 1.05, S / 2)); im, seg, c2id = r.shot(S - 2.0, S / 2, yaw, pitch)
-        m = mask(seg, c2id, "door|1|1"); m0 = m if m0 is None else m0; mu = im[m].astype(float).mean(0)
-        fr.append(im); mk.append(m)
-        for k, val in (("kind", "door"), ("asset", "Doorway_6"), ("variant", vi), ("view_deg", 0),
-                       ("mask_iou_v0", float((m & m0).sum() / max((m | m0).sum(), 1))), ("mask_mean_rgb", mu), ("mask_mean_lab", lab(mu))):
-            meta[k].append(val)
-    write_part(out / "flat.h5", fr, meta, masks=mk, attrs={"paintings": "asset swap, frames within 2 cm; camera orbit 0/20/40/60 deg at 1.75 m",
-                                                          "door": "Doorway_6 under RandomizeMaterials, camera 2 m inside"})
+        r.res(*SIZES[""]); r.step(action="ResetMaterials" if vi == 0 else "RandomizeMaterials")
+        for suf, wh in SIZES.items():                             # the same draw at every size
+            r.res(*wh)
+            yaw, pitch = look((S - 2.0, S / 2), (S, 1.05, S / 2)); im, seg, c2id = r.shot(S - 2.0, S / 2, yaw, pitch)
+            m = mask(seg, c2id, "door|1|1"); m0.setdefault(suf, m); rec(suf, im, m, m0[suf], "door", "Doorway_6", vi, 0)
+    r.res(*SIZES[""])
+    for suf in SIZES:
+        write_part(out / f"flat{suf}.h5", fr[suf], meta[suf], masks=mk[suf],
+                   attrs={"paintings": "asset swap, frames within 2 cm; camera orbit 0/20/40/60 deg at 1.75 m",
+                          "door": "Doorway_6 under RandomizeMaterials, camera 2 m inside; each draw rendered at 160x120 and 224x168"})
 
 
 def cmd_render(a) -> int:
     sq = _sq(); A = assets(); out = Path(a.out) / "parts"; out.mkdir(parents=True, exist_ok=True); r = R(sq.make_square_house())
+    suf = next(k for k, v in SIZES.items() if f"{v[0]}x{v[1]}" == a.res)
     for part in a.parts.split(","):
         if part.startswith("rooms_"):
-            render_rooms(r, sq, A, part[6:], out)
+            r.res(*SIZES[suf]); render_rooms(r, sq, A, part[6:], out, suf); r.res(*SIZES[""])
         elif part == "objects":
             render_objects(r, sq, A, out)
         elif part == "flat":
@@ -445,13 +475,13 @@ def cmd_merge(a) -> int:
     import h5py
     import imageio.v2 as iio
     base = Path(a.out); parts = base / "parts"; fin = base / "final"; fin.mkdir(parents=True, exist_ok=True)
-    dst = fin / "spin_v2.h5"; tmp = fin / "spin_v2.h5.tmp"
+    suf = a.suffix; Wd, Hd = SIZES[suf]; dst = fin / f"spin_v2{suf}.h5"; tmp = fin / f"spin_v2{suf}.h5.tmp"
     with h5py.File(tmp, "w") as f:
         f.attrs["protocol"] = ("spin_v2 (datasets prep/procthor_routes/spin_v2.py): ai2thor 5.0.0 CloudRendering, third-party camera "
-                               f"1.454 m, vFOV {VFOV:.2f} (hFOV 90), {W}x{H}, Rupert Tawiah-Quashie's square room / lighting (spin_v1)")
-        g = f.create_group("rooms"); srcs = [h5py.File(parts / f"rooms_{x}.h5", "r") for x in ARRS]
+                               f"1.454 m, vFOV {VFOV:.2f} (hFOV 90), {Wd}x{Hd}, Rupert Tawiah-Quashie's square room / lighting (spin_v1)")
+        g = f.create_group("rooms"); srcs = [h5py.File(parts / f"rooms_{x}{suf}.h5", "r") for x in ARRS]
         n = sum(len(s["frames"]) for s in srcs)
-        fr = g.create_dataset("frames", (n, H, W, 3), np.uint8, compression="gzip", compression_opts=4, chunks=(1, H, W, 3))
+        fr = g.create_dataset("frames", (n, Hd, Wd, 3), np.uint8, compression="gzip", compression_opts=4, chunks=(1, Hd, Wd, 3))
         cols = {k: [] for k in ("wall_idx", "wall", "wall_kind", "yaw")}; arr = []; i = 0
         for x, s in zip(ARRS, srcs):
             k = len(s["frames"])
@@ -466,7 +496,7 @@ def cmd_merge(a) -> int:
         for s in srcs:
             s.close()
         for name in ("objects", "flat"):
-            with h5py.File(parts / f"{name}.h5", "r") as s:
+            with h5py.File(parts / f"{name}{suf}.h5", "r") as s:
                 g = f.create_group(name)
                 for k in s:
                     s.copy(k, g)
@@ -478,18 +508,18 @@ def cmd_merge(a) -> int:
         tex = sorted(set(wi[kind == "texture"]))[::40][:3]; pai = sorted(set(wi[kind == "paint"]))[::14][:3]
         rows = [[R_["frames"][int(np.where((ar == x) & (wi == w) & (ya == y))[0][0])] for y in (45, 90, 135, 180, 225)]
                 for x in ARRS for w in tex + pai]
-        iio.imwrite(fin / "rooms_sheet.png", sheet(rows))
+        iio.imwrite(fin / f"rooms_sheet{suf}.png", sheet(rows))
         O = f["objects"]; asset = O["asset"][:].astype(str); rows = []
         for aid in dict.fromkeys(asset):
             idx = np.where(asset == aid)[0]; rows.append([O["frames"][int(i)] for i in idx])
-        iio.imwrite(fin / "objects_sheet.png", sheet(rows, scale=1))
+        iio.imwrite(fin / f"objects_sheet{suf}.png", sheet(rows, scale=1))
         F = f["flat"]; rows = [[F["frames"][i] for i in range(k, k + 4)] for k in range(0, len(F["frames"]), 4)]
-        iio.imwrite(fin / "flat_sheet.png", sheet(rows))
+        iio.imwrite(fin / f"flat_sheet{suf}.png", sheet(rows))
     h = hashlib.sha256()
     with open(dst, "rb") as fh:
         for b in iter(lambda: fh.read(1 << 24), b""):
             h.update(b)
-    (fin / "spin_v2.h5.sha256").write_text(f"{h.hexdigest()}  spin_v2.h5\n")
+    (fin / f"spin_v2{suf}.h5.sha256").write_text(f"{h.hexdigest()}  {dst.name}\n")
     print(f"MERGED {dst} {dst.stat().st_size} bytes sha256 {h.hexdigest()}", flush=True)
     return 0
 
@@ -510,8 +540,9 @@ def main(argv=None) -> int:
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("preview"); p.add_argument("--out", required=True); p.add_argument("--only", default="")
     p = sub.add_parser("render"); p.add_argument("--out", required=True)
-    p.add_argument("--parts", required=True, help="rooms_empty,rooms_A,rooms_B,objects,flat")
-    p = sub.add_parser("merge"); p.add_argument("--out", required=True)
+    p.add_argument("--parts", required=True, help="rooms_empty,rooms_A,rooms_B,objects,flat (objects / flat: both sizes)")
+    p.add_argument("--res", default="160x120", help="rooms size: 160x120 or 224x168")
+    p = sub.add_parser("merge"); p.add_argument("--out", required=True); p.add_argument("--suffix", default="", choices=list(SIZES))
     a = ap.parse_args(argv)
     return {"preview": cmd_preview, "render": cmd_render, "merge": cmd_merge}[a.cmd](a)
 
