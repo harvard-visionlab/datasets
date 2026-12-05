@@ -271,6 +271,229 @@ def preview_flat(r, sq, A, out):
     return meta
 
 
+# ----------------------------------------------------------------------------------------------- full render (v2)
+ARRS = ("empty", "A", "B")
+SPIN_YAWS = np.arange(45, 226)                                   # 181 yaws, 1 deg (spin_v1)
+N_ASSETS = 5
+SMALL = ("Chair", "Dresser")                                     # may come to 1.2 m
+RGB_MIN, AB_MIN, TRIES = 12.0, 8.0, 25
+
+
+def lab(rgb):
+    """CIE Lab (D65) of an sRGB colour given 0-255."""
+    c = np.asarray(rgb, float) / 255.0
+    c = np.where(c > 0.04045, ((c + 0.055) / 1.055) ** 2.4, c / 12.92)
+    xyz = np.array([[0.4124, 0.3576, 0.1805], [0.2126, 0.7152, 0.0722], [0.0193, 0.1192, 0.9505]]) @ c
+    xyz = xyz / np.array([0.95047, 1.0, 1.08883])
+    f = np.where(xyz > (6 / 29) ** 3, np.cbrt(xyz), xyz / (3 * (6 / 29) ** 2) + 4 / 29)
+    return np.array([116 * f[1] - 16, 500 * (f[0] - f[1]), 200 * (f[1] - f[2])])
+
+
+def walls_palette(sq):
+    pal = json.loads(PALETTE.read_text())
+    floor = sq.material(pal["floor"]["name"]); ceil = sq.material(pal["ceiling"]["name"], tuple(pal["ceiling"]["color"][k] for k in "rgb"))
+    mats = [sq.material(w["name"], tuple(w["color"][k] for k in "rgb") if w.get("color") else None) for w in pal["walls"]]
+    return pal["walls"], mats, floor, ceil
+
+
+def write_part(path, frames, meta: dict, masks=None, attrs=None):
+    import h5py
+    tmp = Path(str(path) + ".tmp")
+    with h5py.File(tmp, "w") as f:
+        f.create_dataset("frames", data=np.asarray(frames, np.uint8), compression="gzip", compression_opts=4, chunks=(1, H, W, 3))
+        if masks is not None:
+            f.create_dataset("masks", data=np.asarray(masks, bool), compression="gzip", compression_opts=4, chunks=(1, H, W))
+        for k, v in meta.items():
+            v = np.asarray(v)
+            f.create_dataset(k, data=v.astype("S128") if v.dtype.kind in "UO" else v)
+        for k, v in (attrs or {}).items():
+            f.attrs[k] = v if isinstance(v, (str, int, float)) else json.dumps(v, default=str)
+    tmp.rename(path)
+
+
+def render_rooms(r, sq, A, arr, out):
+    walls, mats, floor, ceil = walls_palette(sq); objs = [] if arr == "empty" else arrangement(arr, A)
+    fr, meta = [], {k: [] for k in ("wall_idx", "wall", "wall_kind", "yaw")}
+    for i, (w, wm) in enumerate(zip(walls, mats)):
+        h = sq.make_square_house(ROOM, wm, floor, ceil); h["objects"] = copy.deepcopy(objs); r.reset(h)
+        for yaw in SPIN_YAWS:
+            fr.append(r.shot(ROOM / 2, ROOM / 2, float(yaw))[0])
+            meta["wall_idx"].append(i); meta["wall"].append(w["name"]); meta["yaw"].append(int(yaw))
+            meta["wall_kind"].append("paint" if w["name"] == "PureWhite" else "texture")
+        if i % 20 == 0:
+            print(f"rooms {arr}: wall {i + 1}/{len(walls)}", flush=True)
+    write_part(out / f"rooms_{arr}.h5", fr, meta, attrs={"arrangement": arr, "objects": objs})
+
+
+def render_objects(r, sq, A, out, target_frac=0.35):
+    S = 10.0; grey = sq.material("PureWhite", (0.55, 0.55, 0.55))
+    base = sq.make_square_house(S, grey, sq.material("PureWhite", (0.45, 0.45, 0.45)), sq.material("PureWhite"))
+    fr, mk, log = [], [], []
+    meta = {k: [] for k in ("category", "asset", "variant", "view_deg", "distance_m", "cam_pitch_deg", "mask_mean_rgb",
+                            "mask_mean_lab", "mask_px", "mask_equal_v0", "variant_attempts", "variant_distinct")}
+
+    def place(aid):
+        o = obj(A[aid]["category"], aid, S / 2, S / 2, 0, A); h = copy.deepcopy(base); h["objects"] = [o]; r.reset(h)
+        return o
+
+    def turn(o, deg):
+        r.step(action="TeleportObject", objectId=o["id"], position=o["position"], rotation=dict(x=0, y=float(deg), z=0), forceAction=True)
+
+    def cam(aid, d):
+        return look((S / 2, S / 2 + d), (S / 2, A[aid]["boundingBox"]["y"] / 2, S / 2))
+
+    for cat in D2_CATS:
+        chosen = []
+        for aid in sorted(k for k, v in A.items() if v["category"] == cat):
+            if len(chosen) == N_ASSETS:
+                break
+            o = place(aid); yaw, pitch = cam(aid, 2.25); im0, seg, c2id = r.shot(S / 2, S / 2 + 2.25, yaw, pitch)
+            m = mask(seg, c2id, o["id"]); rows_px = np.where(m.any(1))[0]; cols_px = np.where(m.any(0))[0]
+            if not len(rows_px) or (np.ptp(rows_px) + 1) / H < 0.05:
+                log.append(f"{cat} {aid}: too small / not visible"); continue
+            solid = m.sum() / ((np.ptp(rows_px) + 1) * (np.ptp(cols_px) + 1))
+            if cat == "ShelvingUnit" and solid < 0.55:
+                log.append(f"{cat} {aid}: open frame (solidity {solid:.2f})"); continue
+            ch = []
+            for _ in range(3):
+                r.step(action="RandomizeMaterials"); im = r.shot(S / 2, S / 2 + 2.25, yaw, pitch)[0]
+                ch.append(float(np.abs(im[m].astype(float).mean(0) - im0[m].astype(float).mean(0)).max()))
+            if max(ch) <= RGB_MIN:
+                log.append(f"{cat} {aid}: RandomizeMaterials leaves it unchanged"); continue
+            chosen.append((aid, (np.ptp(rows_px) + 1) / H))
+        if not chosen:
+            log.append(f"{cat}: no usable asset, category dropped"); print(log[-1], flush=True); continue
+        for aid, frac in chosen:
+            d = float(np.clip(2.25 * frac / target_frac, 1.2 if cat in SMALL else 1.5, 3.0))
+            o = place(aid); yaw, pitch = cam(aid, d); prev, ref_masks = [], {}
+            for vi in range(4):
+                for att in range(1, (1 if vi == 0 else TRIES) + 1):
+                    r.step(action="ResetMaterials" if vi == 0 else "RandomizeMaterials"); turn(o, 0)
+                    im, seg, c2id = r.shot(S / 2, S / 2 + d, yaw, pitch); m = mask(seg, c2id, o["id"])
+                    mu = im[m].astype(float).mean(0); L = lab(mu)
+                    ok = all(np.linalg.norm(mu - p) > RGB_MIN and np.linalg.norm(L[1:] - pl[1:]) > AB_MIN for p, pl in prev)
+                    if ok or vi == 0:
+                        break
+                prev.append((mu, L))
+                for v in VIEWS:
+                    turn(o, v); im, seg, c2id = r.shot(S / 2, S / 2 + d, yaw, pitch); m = mask(seg, c2id, o["id"])
+                    if vi == 0:
+                        ref_masks[v] = m
+                    mu_v = im[m].astype(float).mean(0) if m.any() else np.zeros(3)
+                    fr.append(im); mk.append(m)
+                    for k, val in (("category", cat), ("asset", aid), ("variant", vi), ("view_deg", v), ("distance_m", d),
+                                   ("cam_pitch_deg", pitch), ("mask_mean_rgb", mu_v), ("mask_mean_lab", lab(mu_v)),
+                                   ("mask_px", int(m.sum())), ("mask_equal_v0", bool((m == ref_masks[v]).all())),
+                                   ("variant_attempts", att), ("variant_distinct", bool(ok or vi == 0))):
+                        meta[k].append(val)
+            print(f"objects {cat} {aid}: d={d:.2f} m", flush=True)
+    write_part(out / "objects.h5", fr, meta, masks=mk, attrs={"selection_log": log, "views": "object yaw in place, camera fixed",
+                                                              "distinct": f"rgb L2 > {RGB_MIN} and Lab a*b* > {AB_MIN} vs every earlier variant (view 0)"})
+
+
+def render_flat(r, sq, A, out):
+    S = 6.0; wm = sq.material("PureWhite", (0.6, 0.6, 0.6))
+    base = sq.make_square_house(S, wm, sq.material("DarkWoodFloors"), sq.material("PureWhite"))
+    fr, mk = [], []; meta = {k: [] for k in ("kind", "asset", "variant", "view_deg", "mask_iou_v0", "mask_mean_rgb", "mask_mean_lab")}
+    ref = {}
+    for vi, aid in enumerate(FLAT_PAINTINGS):
+        o = obj("Painting", aid, S - 0.02, S / 2, 270, A, y=1.6); h = copy.deepcopy(base); h["objects"] = [o]; r.reset(h)
+        for v in (0, 20, 40, 60):
+            cx, cz = S - 0.02 - 1.75 * math.cos(math.radians(v)), S / 2 + 1.75 * math.sin(math.radians(v))
+            yaw, pitch = look((cx, cz), (S - 0.02, 1.6, S / 2)); im, seg, c2id = r.shot(cx, cz, yaw, pitch); m = mask(seg, c2id, o["id"])
+            ref.setdefault(v, m); mu = im[m].astype(float).mean(0)
+            fr.append(im); mk.append(m)
+            for k, val in (("kind", "painting"), ("asset", aid), ("variant", vi), ("view_deg", v),
+                           ("mask_iou_v0", float((m & ref[v]).sum() / max((m | ref[v]).sum(), 1))), ("mask_mean_rgb", mu), ("mask_mean_lab", lab(mu))):
+                meta[k].append(val)
+    wid = f"wall|1|{S:.2f}|{S:.2f}|{S:.2f}|{0:.2f}"; eid = f"wall|exterior|{S:.2f}|{S:.2f}|{S:.2f}|{0:.2f}"
+    dA = A["Doorway_6"]["boundingBox"]; along = S / 2
+    door = {"id": "door|1|1", "room0": "room|1", "room1": "room|1", "wall0": wid, "wall1": eid, "assetId": "Doorway_6",
+            "openable": True, "openness": 0,
+            "holePolygon": [{"x": along - dA["x"] / 2, "y": 0, "z": 0}, {"x": along + dA["x"] / 2, "y": dA["y"], "z": 0}],
+            "assetPosition": {"x": along, "y": dA["y"] / 2, "z": 0}}
+    h = copy.deepcopy(base); h["doors"] = [door]; r.reset(h); m0 = None
+    for vi in range(4):
+        r.step(action="ResetMaterials" if vi == 0 else "RandomizeMaterials")
+        yaw, pitch = look((S - 2.0, S / 2), (S, 1.05, S / 2)); im, seg, c2id = r.shot(S - 2.0, S / 2, yaw, pitch)
+        m = mask(seg, c2id, "door|1|1"); m0 = m if m0 is None else m0; mu = im[m].astype(float).mean(0)
+        fr.append(im); mk.append(m)
+        for k, val in (("kind", "door"), ("asset", "Doorway_6"), ("variant", vi), ("view_deg", 0),
+                       ("mask_iou_v0", float((m & m0).sum() / max((m | m0).sum(), 1))), ("mask_mean_rgb", mu), ("mask_mean_lab", lab(mu))):
+            meta[k].append(val)
+    write_part(out / "flat.h5", fr, meta, masks=mk, attrs={"paintings": "asset swap, frames within 2 cm; camera orbit 0/20/40/60 deg at 1.75 m",
+                                                          "door": "Doorway_6 under RandomizeMaterials, camera 2 m inside"})
+
+
+def cmd_render(a) -> int:
+    sq = _sq(); A = assets(); out = Path(a.out) / "parts"; out.mkdir(parents=True, exist_ok=True); r = R(sq.make_square_house())
+    for part in a.parts.split(","):
+        if part.startswith("rooms_"):
+            render_rooms(r, sq, A, part[6:], out)
+        elif part == "objects":
+            render_objects(r, sq, A, out)
+        elif part == "flat":
+            render_flat(r, sq, A, out)
+        print(f"PART_DONE {part}", flush=True)
+    return 0
+
+
+def cmd_merge(a) -> int:
+    """parts/*.h5 -> final/spin_v2.h5 (groups rooms / objects / flat) + preview sheets + sha256."""
+    import hashlib
+
+    import h5py
+    import imageio.v2 as iio
+    base = Path(a.out); parts = base / "parts"; fin = base / "final"; fin.mkdir(parents=True, exist_ok=True)
+    dst = fin / "spin_v2.h5"; tmp = fin / "spin_v2.h5.tmp"
+    with h5py.File(tmp, "w") as f:
+        f.attrs["protocol"] = ("spin_v2 (datasets prep/procthor_routes/spin_v2.py): ai2thor 5.0.0 CloudRendering, third-party camera "
+                               f"1.454 m, vFOV {VFOV:.2f} (hFOV 90), {W}x{H}, Rupert Tawiah-Quashie's square room / lighting (spin_v1)")
+        g = f.create_group("rooms"); srcs = [h5py.File(parts / f"rooms_{x}.h5", "r") for x in ARRS]
+        n = sum(len(s["frames"]) for s in srcs)
+        fr = g.create_dataset("frames", (n, H, W, 3), np.uint8, compression="gzip", compression_opts=4, chunks=(1, H, W, 3))
+        cols = {k: [] for k in ("wall_idx", "wall", "wall_kind", "yaw")}; arr = []; i = 0
+        for x, s in zip(ARRS, srcs):
+            k = len(s["frames"])
+            for j in range(0, k, 4096):
+                fr[i + j:i + min(j + 4096, k)] = s["frames"][j:j + 4096]
+            for c in cols:
+                cols[c].append(s[c][:])
+            arr += [x] * k; i += k; g.attrs[f"objects_{x}"] = s.attrs["objects"]
+        for c, v in cols.items():
+            g.create_dataset(c, data=np.concatenate(v))
+        g.create_dataset("arrangement", data=np.array(arr, "S8")); g.attrs["yaws"] = "45..225 deg, 1 deg steps (181 per room)"
+        for s in srcs:
+            s.close()
+        for name in ("objects", "flat"):
+            with h5py.File(parts / f"{name}.h5", "r") as s:
+                g = f.create_group(name)
+                for k in s:
+                    s.copy(k, g)
+                for k, v in s.attrs.items():
+                    g.attrs[k] = v
+    tmp.rename(dst)
+    with h5py.File(dst, "r") as f:                                      # preview sheets from the final file
+        R_ = f["rooms"]; wi = R_["wall_idx"][:]; ya = R_["yaw"][:]; ar = R_["arrangement"][:].astype(str); kind = R_["wall_kind"][:].astype(str)
+        tex = sorted(set(wi[kind == "texture"]))[::40][:3]; pai = sorted(set(wi[kind == "paint"]))[::14][:3]
+        rows = [[R_["frames"][int(np.where((ar == x) & (wi == w) & (ya == y))[0][0])] for y in (45, 90, 135, 180, 225)]
+                for x in ARRS for w in tex + pai]
+        iio.imwrite(fin / "rooms_sheet.png", sheet(rows))
+        O = f["objects"]; asset = O["asset"][:].astype(str); rows = []
+        for aid in dict.fromkeys(asset):
+            idx = np.where(asset == aid)[0]; rows.append([O["frames"][int(i)] for i in idx])
+        iio.imwrite(fin / "objects_sheet.png", sheet(rows, scale=1))
+        F = f["flat"]; rows = [[F["frames"][i] for i in range(k, k + 4)] for k in range(0, len(F["frames"]), 4)]
+        iio.imwrite(fin / "flat_sheet.png", sheet(rows))
+    h = hashlib.sha256()
+    with open(dst, "rb") as fh:
+        for b in iter(lambda: fh.read(1 << 24), b""):
+            h.update(b)
+    (fin / "spin_v2.h5.sha256").write_text(f"{h.hexdigest()}  spin_v2.h5\n")
+    print(f"MERGED {dst} {dst.stat().st_size} bytes sha256 {h.hexdigest()}", flush=True)
+    return 0
+
+
 def cmd_preview(a) -> int:
     sq = _sq(); A = assets(); out = Path(a.out); out.mkdir(parents=True, exist_ok=True)
     r = R(sq.make_square_house()); meta = {}
@@ -286,8 +509,11 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("preview"); p.add_argument("--out", required=True); p.add_argument("--only", default="")
+    p = sub.add_parser("render"); p.add_argument("--out", required=True)
+    p.add_argument("--parts", required=True, help="rooms_empty,rooms_A,rooms_B,objects,flat")
+    p = sub.add_parser("merge"); p.add_argument("--out", required=True)
     a = ap.parse_args(argv)
-    return {"preview": cmd_preview}[a.cmd](a)
+    return {"preview": cmd_preview, "render": cmd_render, "merge": cmd_merge}[a.cmd](a)
 
 
 if __name__ == "__main__":
