@@ -1,5 +1,5 @@
-"""procthor-goalwalks2-gaze-objects (--variant goalwalks2, default; gaze.py render2) and procthor-goalwalks-gaze-objects
-(--variant goalwalks; gaze.py render) stores, policy objects_in: the walks of the base dataset (procthor-goalwalks2-objects
+"""procthor-goalwalks2-gaze-objects (--variant goalwalks2, default; gaze.py render2), procthor-goalwalks2-gaze-nav
+(--variant goalwalks2-nav; render2, nav_rf) and procthor-goalwalks-gaze-objects (--variant goalwalks; gaze.py render) stores, policy objects_in: the walks of the base dataset (procthor-goalwalks2-objects
 / procthor-goalwalks-objects: same records, order, clip_ids, splits) seen through a moving EYE. The record schema keeps
 goalwalks2's fields with the camera's meaning (video = eye camera; headings / pitches = camera = eye), so goalwalks2
 loaders work unchanged, and adds head, body and eye-in-head fields. datasets env (slipstream, av, torchcodec).
@@ -21,6 +21,9 @@ float32[1000], eye_in_head float32[1000,2] = (wrap(headings - head_headings), pi
 left of head, + pitch = down), saccade bool[1000], fixation_idx int16[1000], fps, num_frames, duration_s.
 verify: mp4 metadata of every record, every float/bool/int field of EVERY record equals the render (float32), PSNR of
 random 61-frame windows; checks that positions / head fields equal the base dataset's records.
+goalwalks2-nav variant (procthor-goalwalks2-gaze-nav): the same walks under policy nav_rf (gaze.py: navigation targets
+with floor release), plus per-frame seg_share float16[1000,5] (SEG_CLASSES shares of the eye frame) and target_kind
+int8[1000] (index into NAV_KINDS); walks.parquet adds per-walk seg_share means.
 goalwalks variant: the goalwalks camera has no separate head, so head_headings = body_headings = goalwalks' headings
 (the planned body heading), head_pitches = head_rolls = 0; one frame = gaze.DT_MS = 88.5 ms (0.115 m at 1.3 m/s).
 """
@@ -45,22 +48,32 @@ from .goalwalks_build import LAB_BASE, LEN_WINDOW, S3_BASE, _psnr, ego
 from .goalwalks_build import store_name as gw_store
 
 POLICY = "objects_in"
+SEG_CLASSES = ("floor", "wall", "door", "furniture", "other")                        # = gaze.SEG_CLASSES
+NAV_KINDS = ("ahead", "object", "path", "travel", "doorway", "obstacle", "junction")  # target_kind codes
 YAW_LIM, PITCH_LIM = 40.0, (-20.0, 50.0)
 VARIANTS = {   # dataset, base dataset, base store name, frames per second of simulated time, base fields to match exactly
     "goalwalks2": dict(dataset="procthor-goalwalks2-gaze-objects", base="procthor-goalwalks2-objects", base_store=gw2_store,
                        hz=15.0, same=(("positions", "positions"), ("head_headings", "headings"), ("head_pitches", "pitches")),
                        source="procthor_routes.gaze render2 (objects_in) on procthor-goalwalks2 plans"),
+    "goalwalks2-nav": dict(dataset="procthor-goalwalks2-gaze-nav", base="procthor-goalwalks2-objects", base_store=gw2_store,
+                           hz=15.0, same=(("positions", "positions"), ("head_headings", "headings"), ("head_pitches", "pitches")),
+                           source="procthor_routes.gaze render2 (nav_rf) on procthor-goalwalks2 plans",
+                           policy="nav_rf", extra=True),
     "goalwalks": dict(dataset="procthor-goalwalks-gaze-objects", base="procthor-goalwalks-objects",
                       base_store=lambda f: gw_store("objects", f), hz=1000.0 / (0.115 / 1.3 * 1000),
                       same=(("positions", "positions"), ("head_headings", "headings")),
                       source="procthor_routes.gaze render (objects_in) on procthor-goalwalks plans"),
 }
-V = VARIANTS["goalwalks2"]; DATASET = V["dataset"]; CAPTURE_HZ = V["hz"]
+VARIANT = "goalwalks2"; V = VARIANTS[VARIANT]; DATASET = V["dataset"]; CAPTURE_HZ = V["hz"]
 
 
 def use(variant: str) -> None:
-    global V, DATASET, CAPTURE_HZ
-    V = VARIANTS[variant]; DATASET = V["dataset"]; CAPTURE_HZ = V["hz"]
+    global V, VARIANT, DATASET, CAPTURE_HZ, POLICY, FIELD_TYPES, ARRAYS
+    VARIANT = variant; V = VARIANTS[variant]; DATASET = V["dataset"]; CAPTURE_HZ = V["hz"]; POLICY = V.get("policy", "objects_in")
+    FIELD_TYPES = dict(BASE_FIELD_TYPES)
+    if V.get("extra"):
+        FIELD_TYPES.update(seg_share=f"float16[{N_STEPS},{len(SEG_CLASSES)}]", target_kind=f"int8[{N_STEPS}]")
+    ARRAYS = [k for k, v in FIELD_TYPES.items() if "[" in v]
 
 
 def store_name(folder: str) -> str:
@@ -84,13 +97,22 @@ def fields_of(z) -> dict[str, np.ndarray]:
         hp = roll = np.zeros(N_STEPS, np.float32)
     pitch = np.radians(z["pitch_deg"]).astype(np.float32)
     eih = np.stack([wrap(cam_h.astype(np.float64) - head_h), pitch.astype(np.float64) - hp], -1).astype(np.float32)
-    return {"positions": z["pos_h"].astype(np.float32), "headings": cam_h, "pitches": pitch, "head_headings": head_h,
-            "head_pitches": hp, "head_rolls": roll, "body_headings": np.asarray(body).astype(np.float32),
-            "eye_in_head": eih, "saccade": z["saccade"].astype(bool), "fixation_idx": z["fix_idx"].astype(np.int16)}
+    out = {"positions": z["pos_h"].astype(np.float32), "headings": cam_h, "pitches": pitch, "head_headings": head_h,
+           "head_pitches": hp, "head_rolls": roll, "body_headings": np.asarray(body).astype(np.float32),
+           "eye_in_head": eih, "saccade": z["saccade"].astype(bool), "fixation_idx": z["fix_idx"].astype(np.int16)}
+    if V.get("extra"):
+        tk = z["target_kind"].astype(str); code = {k: i for i, k in enumerate(NAV_KINDS)}
+        bad = set(tk) - set(code)
+        if bad:
+            raise ValueError(f"unknown target kinds {bad}")
+        out["seg_share"] = z["seg_share"].astype(np.float16)
+        out["target_kind"] = np.array([code[k] for k in tk], np.int8)
+    return out
 
 
 def _scan(args) -> dict:
-    clip_id, path, folder, hz = args
+    clip_id, path, folder, hz, variant = args
+    use(variant)
     z = np.load(path); rgb = z["eye"]
     if rgb.shape != (N_STEPS, H, W, 3):
         raise ValueError(f"{path}: {rgb.shape}")
@@ -107,6 +129,8 @@ def _scan(args) -> dict:
                amp_deg_median=float(np.median(amp)) if len(amp) else 0.0, share_limit_forced=float(np.mean(causes[1:] == "limit")) if len(amp) else 0.0,
                eye_in_head_max_abs_yaw_deg=float(np.abs(eih[:, 0]).max()), eye_in_head_pitch_min_deg=float(eih[:, 1].min()),
                eye_in_head_pitch_max_deg=float(eih[:, 1].max()), frames_over_limit=over, mean_brightness=float(x.mean()))
+    if V.get("extra"):
+        row.update({f"seg_{c}_mean": float(m) for c, m in zip(SEG_CLASSES, f["seg_share"].astype(np.float64).mean(0))})
     fx = pd.DataFrame(dict(clip_id=clip_id, fixation_idx=np.arange(len(z["fix_t"]), dtype=np.int16), frame=z["fix_t"].astype(np.int16),
                            kind=z["kinds"].astype(str), target_id=z["ids"].astype(str), cause=causes.astype(str),
                            amp_deg=z["amp_deg"].astype(np.float32), nearest_candidate_deg=z["a_near"].astype(np.float32),
@@ -123,7 +147,7 @@ def cmd_index(a) -> int:
     miss = [str(p) for p in paths if not p.exists()]
     if miss:
         sys.exit(f"{len(miss)} walks not rendered, e.g. {miss[:3]}")
-    jobs = [(c, p, f, CAPTURE_HZ) for c, p, f in zip(rec["clip_id"], paths, rec["folder"])]
+    jobs = [(c, p, f, CAPTURE_HZ, VARIANT) for c, p, f in zip(rec["clip_id"], paths, rec["folder"])]
     print(f"scanning {len(jobs)} walks, {a.workers} workers", flush=True)
     rows, fxs = [], []; n, s1, s2 = 0, np.zeros(3), np.zeros(3); acc = [[0, 0.0, 0.0] for _ in range(3)]
     with ProcessPoolExecutor(a.workers) as ex:
@@ -162,11 +186,12 @@ def cmd_index(a) -> int:
     return 0 if st["frames_over_limit"] == 0 else 1
 
 
-FIELD_TYPES = {"video": "bytes", "positions": f"float32[{N_STEPS},2]", "headings": f"float32[{N_STEPS}]",
+BASE_FIELD_TYPES = {"video": "bytes", "positions": f"float32[{N_STEPS},2]", "headings": f"float32[{N_STEPS}]",
                "pitches": f"float32[{N_STEPS}]", "head_headings": f"float32[{N_STEPS}]", "head_pitches": f"float32[{N_STEPS}]",
                "head_rolls": f"float32[{N_STEPS}]", "body_headings": f"float32[{N_STEPS}]",
                "eye_in_head": f"float32[{N_STEPS},2]", "saccade": f"bool[{N_STEPS}]", "fixation_idx": f"int16[{N_STEPS}]",
                "fps": "float", "num_frames": "int", "duration_s": "float"}
+FIELD_TYPES = dict(BASE_FIELD_TYPES)
 ARRAYS = [k for k, v in FIELD_TYPES.items() if "[" in v]
 
 
@@ -214,7 +239,7 @@ def cmd_encode(a) -> int:
     fx[fx["clip_id"].isin(set(rec["clip_id"]))].to_parquet(store / "fixations.parquet", index=False)
     vbytes = sum(p.stat().st_size for p in store.glob("video*") if p.is_file())
     sm = dict(dataset=DATASET, store=store.name, folder=a.folder, num_records=len(rec), cell="objects", policy=POLICY,
-              source=V["source"], encode=ENCODE,
+              source=V["source"], encode=ENCODE, **({"seg_classes": SEG_CLASSES, "target_kinds": NAV_KINDS} if V.get("extra") else {}),
               capture_hz=CAPTURE_HZ, fields=FIELD_TYPES, software=software_versions(), video_bytes=vbytes,
               encode_seconds=round(time.perf_counter() - t), built=time.strftime("%Y-%m-%dT%H:%M:%S"))
     (store / "store_manifest.json").write_text(json.dumps(sm, indent=1))
