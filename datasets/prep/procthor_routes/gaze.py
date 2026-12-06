@@ -136,6 +136,9 @@ POLICIES = {
 # Upward gaze (targets above the planned head pitch) is carried by the eye; the head returns to the plan.
 HEAD = dict(dead=3.0, gain1=0.2, knee=15.0, gain2=0.45, max=20.0, lat_ms=60.0, dur0=550.0, dur_k=0.0)
 POLICIES["nav2"] = dict(POLICIES["nav"], retry=True, path_d2=(1.0, 4.0), travel_d2=(2.5, 10.0), band_w=0.3, head=HEAD)
+# nav_r (2026-12-05, George): nav + nav2's distance retry only; head pitch as released (nav2's head pitch made the camera
+# pitch too steep; head pitch moves to the human-sized-saccade work)
+POLICIES["nav_r"] = dict(POLICIES["nav"], retry=True, path_d2=(1.0, 4.0), travel_d2=(2.5, 10.0), band_w=0.3)
 NOFIX = ("painting", "window", "poster", "mirror", "wall_decor")      # flat wall items: never nav targets (doors are)
 
 
