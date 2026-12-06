@@ -141,6 +141,10 @@ POLICIES["nav2"] = dict(POLICIES["nav"], retry=True, path_d2=(1.0, 4.0), travel_
 POLICIES["nav_r"] = dict(POLICIES["nav"], retry=True, path_d2=(1.0, 4.0), travel_d2=(2.5, 10.0), band_w=0.3)
 # nav_r15: nav_r with the path retry starting at 1.5 m (nav_r's 1.0-1.5 m path points made 40 % of its frames > 45 deg down)
 POLICIES["nav_r15"] = dict(POLICIES["nav_r"], path_d2=(1.5, 4.0))
+# nav_rf: nav_r + floor release: a floor-level target (y < 0.3 m: path, junction, low objects) closer than floor_release m
+# horizontally is not eligible, and a fixation on one ends when the walker comes that close (caps floor-gaze depression
+# at ~atan(1.454 / 1.5) = 44 deg; look-ahead ~2 m on flat ground: Matthis et al. 2018)
+POLICIES["nav_rf"] = dict(POLICIES["nav_r"], floor_release=1.5)
 NOFIX = ("painting", "window", "poster", "mirror", "wall_decor")      # flat wall items: never nav targets (doors are)
 
 
@@ -250,6 +254,9 @@ class Gaze:
     def ok(self, t, P, plan=None):
         yaw, pitch = look_at(self.cam(t), P)
         hp = self.hpitch[t] if plan is None and self.pol.get("head") is None else self.hp_at(t, plan)
+        fr = self.pol.get("floor_release")
+        if fr and P[1] < 0.3 and math.hypot(P[0] - self.pos[t, 0], P[2] - self.pos[t, 1]) < fr:
+            return False
         return (abs(wrap_deg(yaw - self.hyaw[t])) <= YAW_LIM and PITCH_LIM[0] <= pitch - hp <= PITCH_LIM[1]
                 and np.linalg.norm(np.asarray(P) - self.cam(t)) > 0.6)
 
