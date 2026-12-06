@@ -197,7 +197,7 @@ ARRAYS = [k for k, v in FIELD_TYPES.items() if "[" in v]
 
 class Source:
     def __init__(self, paths: list[str], out: Path):
-        self.paths, self.out = paths, out
+        self.paths, self.out, self.variant = paths, out, VARIANT   # workers may be spawned: re-apply the variant there
 
     @property
     def cache_path(self) -> Path:
@@ -211,6 +211,8 @@ class Source:
         return len(self.paths)
 
     def __getitem__(self, i: int) -> dict:
+        if VARIANT != self.variant:
+            use(self.variant)
         z = np.load(self.paths[i]); fr = z["eye"]
         if fr.shape != (N_STEPS, H, W, 3):
             raise ValueError(f"{self.paths[i]}: {fr.shape}")
