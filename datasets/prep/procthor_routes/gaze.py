@@ -36,6 +36,13 @@ Goalwalks2 (render2; furnished): the same policies on the procthor-goalwalks2 pl
 goals unchanged, 15 Hz); the eye rotates in the head, so limits and look-ahead are head-relative. See cmd_render2.
     python -m procthor_routes.gaze render2 --houses-root <src> --plan <goalwalks2 plan> --split val --walks 3:1000 --out <dir>
 
+nav_rf (chosen 2026-12-05 by George for the 300-walk sample): nav + distance retry for path / travel (every path point
+1-4 m / 2.5-10 m ahead is a candidate, first band preferred; off-frame points allowed while the path stays in the room) +
+floor release: a floor-level target (y < 0.3 m) closer than 1.5 m horizontally is never chosen and a fixation on one ends
+when the walker gets that close (look-ahead ~2 m on flat ground, Matthis et al. 2018), which caps floor-gaze depression at
+~44 deg. Head pitch as released. render2 also stores per frame: seg_share [N, 5] (SEG_CLASSES), target_kind [N] (the
+current fixation's kind), camera pitch_deg (> 0 = down), head_pitch_deg / head_pitch_offset_deg (offset 0 unless `head`).
+
 Index (CPU; trajectory-only tables for analysis, no RGB):
     python -m procthor_routes.gaze index --out <render dir> --index-out <dir>
 <dir>/trajectories_<policy>.npz and trajectories_none.npz (the goalwalks body path, no eye movements), arrays
@@ -145,6 +152,27 @@ POLICIES["nav_r15"] = dict(POLICIES["nav_r"], path_d2=(1.5, 4.0))
 # horizontally is not eligible, and a fixation on one ends when the walker comes that close (caps floor-gaze depression
 # at ~atan(1.454 / 1.5) = 44 deg; look-ahead ~2 m on flat ground: Matthis et al. 2018)
 POLICIES["nav_rf"] = dict(POLICIES["nav_r"], floor_release=1.5)
+# per-frame segmentation shares of the eye frame (seg_share [N, 5], float16, rows sum to 1): floor (ids floor* / room*),
+# wall (wall*), door (door*: doors, doorways, frames), furniture (FURNITURE object types), other (everything else: ceiling,
+# windows, wall art, small objects, unlabelled pixels)
+SEG_CLASSES = ("floor", "wall", "door", "furniture", "other")
+FURNITURE = ("bed", "sofa", "armchair", "chair", "diningtable", "coffeetable", "sidetable", "desk", "dresser", "shelvingunit",
+             "tvstand", "fridge", "countertop", "cabinet", "drawer", "toilet", "bathtub", "bathtubbasin", "sink", "sinkbasin",
+             "ottoman", "stool", "shelf", "dogbed", "safe", "laundryhamper", "showerglass", "showercurtain", "stoveburner",
+             "floorlamp")
+
+
+def seg_shares(seg, c2id):
+    """Shares of SEG_CLASSES in one instance-segmentation frame."""
+    cols, cnt = np.unique(seg[..., :3].reshape(-1, 3), axis=0, return_counts=True); out = np.zeros(5)
+    for col, n in zip(cols, cnt):
+        oid = str(c2id.get(tuple(int(v) for v in col), "")).lower()
+        k = (0 if oid.startswith(("floor", "room")) else 1 if oid.startswith("wall") else 2 if oid.startswith("door")
+             else 3 if oid.split("|")[0] in FURNITURE else 4)
+        out[k] += n
+    return out / out.sum()
+
+
 NOFIX = ("painting", "window", "poster", "mirror", "wall_decor")      # flat wall items: never nav targets (doors are)
 
 
@@ -626,11 +654,12 @@ def run_walk(shot, pos, psi, goals, gf, room, pname, rng, head_yaw_deg=None, hea
         g.hbase = g.hpitch.copy()
     DT = g.dt
     eye = np.zeros((N, thor.H, thor.W, 3), np.uint8); yaw_g = np.zeros(N); pitch_g = np.zeros(N); sacc = np.zeros(N, bool)
-    tid = np.full(N, -1); hits = []; frame = None; lands = {}
+    tid = np.full(N, -1); hits = []; frame = None; lands = {}; segsh = np.zeros((N, 5), np.float16)
     for t in range(N):
         y_, p_, s_ = g.direction(t, frame)
         rgb, seg, dep, c2id = shot(t, y_, p_); g.c2id = c2id
         eye[t], yaw_g[t], pitch_g[t], sacc[t], tid[t] = rgb, y_, p_, s_, len(g.log) - 1
+        segsh[t] = seg_shares(seg, c2id)
         frame = (g.cam(t), y_, p_, rgb, seg, dep)
         L = g.log[-1]
         if not s_ and L["kind"] == "object":                             # self-check: target at the centre
@@ -660,7 +689,8 @@ def run_walk(shot, pos, psi, goals, gf, room, pname, rng, head_yaw_deg=None, hea
                eye_in_head_pitch_range=[round(float(relp.min()), 1), round(float(relp.max()), 1)],
                pitch_range=[round(float(pitch_g.min()), 1), round(float(pitch_g.max()), 1)], saccade_frames=int(sacc.sum()))
     arrays = dict(eye=eye, pos_u=pos, psi_u=psi, yaw_deg=yaw_g, pitch_deg=pitch_g, eye_in_head_deg=np.stack([rel, relp], -1),
-                  head_pitch_deg=g.hpitch.copy(), head_pitch_offset_deg=g.hpitch - g.hbase,
+                  head_pitch_deg=g.hpitch.copy(), head_pitch_offset_deg=g.hpitch - g.hbase, seg_share=segsh,
+                  target_kind=np.array([g.log[i]["kind"] for i in tid]),
                   saccade=sacc, fix_idx=tid,
                   fix_t=np.array([L["t"] for L in g.log]), amp_deg=np.array([L.get("amp_deg", 0.0) for L in g.log]),
                   targets=np.array([L["P"] for L in g.log]), kinds=np.array([L["kind"] for L in g.log]),
