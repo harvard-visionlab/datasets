@@ -139,6 +139,8 @@ POLICIES["nav2"] = dict(POLICIES["nav"], retry=True, path_d2=(1.0, 4.0), travel_
 # nav_r (2026-12-05, George): nav + nav2's distance retry only; head pitch as released (nav2's head pitch made the camera
 # pitch too steep; head pitch moves to the human-sized-saccade work)
 POLICIES["nav_r"] = dict(POLICIES["nav"], retry=True, path_d2=(1.0, 4.0), travel_d2=(2.5, 10.0), band_w=0.3)
+# nav_r15: nav_r with the path retry starting at 1.5 m (nav_r's 1.0-1.5 m path points made 40 % of its frames > 45 deg down)
+POLICIES["nav_r15"] = dict(POLICIES["nav_r"], path_d2=(1.5, 4.0))
 NOFIX = ("painting", "window", "poster", "mirror", "wall_decor")      # flat wall items: never nav targets (doors are)
 
 
