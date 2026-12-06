@@ -116,6 +116,26 @@ POLICIES = {
                       path_d=(1.5, 3.0), travel_d=(4.0, 8.0), turn_d=2.5, turn_boost=4.0, obs_lat=1.0, obs_ahead=(0.5, 6.0),
                       jct_lat=1.5, jct_d=6.0, a_target=5.0, a_sig=0.6, a_min=1.0, recentre=True, dirs=DIRS),
 }
+# nav2 (2026-12-05, George via tjepa-redux): nav + (a) path / travel retry other distances along the path before passing
+# to another type (retry=True: every path point path_d2 / travel_d2 m ahead is a candidate, weight x 1 inside the first
+# band, x band_w outside; a point outside the current frame counts when the path up to it stays in the walker's room,
+# checked on landing: hit rates per kind) and (c) head pitch that carries part of downward gaze shifts (HEAD, see
+# Gaze.plan_head). Saccade sizes as nav / objects_in.
+# Head pitch (deg, > 0 = down) for a target d deg below the planned head pitch: 0 for d <= dead; gain1 * (d - dead) up to
+# knee; plus gain2 * (d - knee) beyond it; at most max. Starts lat_ms after the eye, min-jerk over dur0 + dur_k*|dh| ms;
+# the eye holds the target meanwhile (VOR gain 1). Sources:
+#   gain1 0.2: head share of gaze lowering on flat indoor floor 17% (Thomas et al. 2020 PeerJ 8:e8838, Fig 2); head
+#     contributes even to ~10 deg shifts (Franchak et al. 2021 PLoS ONE; Goossens & Van Opstal 1997 Exp Brain Res 114)
+#   knee 15, gain2 0.45: eyes rarely go beyond ~15 deg (Sprague et al. 2015 Sci Adv; eye-only range ~30-36 deg, Stahl
+#     1999 Exp Brain Res 126 / 2001 136); beyond it the head takes the excess at Stahl's slope 0.77 x Goossens' vertical /
+#     horizontal head-gain ratio ~0.6 (Table 3)
+#   max 20: walking head pitch rotation does not exceed 20 deg (Pozzo et al. 1990 Exp Brain Res 82)
+#   lat_ms 60: head starts 63 +- 36 ms after the eye (Goossens & Van Opstal 1997, Table 2)
+#   dur0 550, dur_k 0: head peak velocity ~3.2 x amplitude /s (Reppert et al. 2018 J Neurophysiol 120), i.e. a
+#     min-jerk duration ~1.875 / 3.2 = 0.59 s, independent of amplitude
+# Upward gaze (targets above the planned head pitch) is carried by the eye; the head returns to the plan.
+HEAD = dict(dead=3.0, gain1=0.2, knee=15.0, gain2=0.45, max=20.0, lat_ms=60.0, dur0=550.0, dur_k=0.0)
+POLICIES["nav2"] = dict(POLICIES["nav"], retry=True, path_d2=(1.0, 4.0), travel_d2=(2.5, 10.0), band_w=0.3, head=HEAD)
 NOFIX = ("painting", "window", "poster", "mirror", "wall_decor")      # flat wall items: never nav targets (doors are)
 
 
@@ -198,13 +218,34 @@ class Gaze:
         # the eye rotates in the HEAD: limits and the look-ahead fallback are relative to head yaw / pitch (deg). goalwalks:
         # head = body heading, pitch 0; goalwalks2 (gaze2): the planned head yaw / pitch, frames at 15 Hz
         self.hyaw, self.hpitch, self.dt = np.degrees(psi_u), np.zeros(len(psi_u)), DT_MS
+        self.hbase = self.hpitch.copy(); self.hplan = (0.0, 1.0, 0.0, 0.0)       # head pitch offset plan (t0, dur, h0, h1)
+
+    def head_off(self, ms, plan=None):
+        """Gaze-driven head pitch offset (deg, > 0 = down) at time ms under plan (t0, dur, h0, h1): min-jerk h0 -> h1."""
+        t0, dur, h0, h1 = self.hplan if plan is None else plan
+        return h0 + (h1 - h0) * min_jerk(min(1.0, max(0.0, (ms - t0) / dur)))
+
+    def hp_at(self, t, plan=None):
+        return self.hbase[t] + self.head_off(t * self.dt, plan)
+
+    def plan_head(self, t, P, t_sacc0):
+        """Head pitch plan (t0, dur, h0, h1) for a gaze shift to P starting at t_sacc0 (ms); see HEAD."""
+        hd = self.pol.get("head")
+        if not hd:
+            return self.hplan
+        tp = look_at(self.cam(t), P)[1] - self.hbase[t]
+        h1 = hd["gain1"] * (min(tp, hd["knee"]) - hd["dead"]) + hd["gain2"] * max(0.0, tp - hd["knee"]) if tp > hd["dead"] else 0.0
+        h1 = float(min(h1, hd["max"]))
+        t0 = t_sacc0 + hd["lat_ms"]; h0 = self.head_off(t0)
+        return (t0, hd["dur0"] + hd["dur_k"] * abs(h1 - h0) + 1e-6, h0, h1)
 
     def cam(self, t):
         return np.array([self.pos[t, 0], thor.CAM_H, self.pos[t, 1]])
 
-    def ok(self, t, P):
+    def ok(self, t, P, plan=None):
         yaw, pitch = look_at(self.cam(t), P)
-        return (abs(wrap_deg(yaw - self.hyaw[t])) <= YAW_LIM and PITCH_LIM[0] <= pitch - self.hpitch[t] <= PITCH_LIM[1]
+        hp = self.hpitch[t] if plan is None and self.pol.get("head") is None else self.hp_at(t, plan)
+        return (abs(wrap_deg(yaw - self.hyaw[t])) <= YAW_LIM and PITCH_LIM[0] <= pitch - hp <= PITCH_LIM[1]
                 and np.linalg.norm(np.asarray(P) - self.cam(t)) > 0.6)
 
     def visible(self, P, frame):
@@ -329,6 +370,24 @@ class Gaze:
             cands.append(("junction", P[m], 1.0, "junction"))
         return cands
 
+    def _along(self, t, frame, typ):
+        """retry: every path point d2 m ahead (0.25 m steps; travel at 1.0 m height, path on the floor). Weight 1 inside
+        the type's first band, band_w outside. In the frame: must be visible; outside it: the path up to the point stays in
+        the walker's current room (no wall between; checked on landing)."""
+        (a0, a1), (b0, b1) = (self.pol["path_d"], self.pol["path_d2"]) if typ == "path" else (self.pol["travel_d"], self.pol["travel_d2"])
+        y = 0.0 if typ == "path" else 1.0; cam, yaw, pitch = frame[:3]; out = []
+        ks = np.unique(np.searchsorted(self.s, self.s[t] + np.arange(b0, b1 + 1e-6, 0.25)))
+        for k in ks[ks < len(self.pos)]:
+            P = np.array([self.pos[k, 0], y, self.pos[k, 1]]); ij = project(cam, yaw, pitch, P)
+            inside = ij is not None and 0 <= round(ij[0]) < thor.H and 0 <= round(ij[1]) < thor.W
+            if inside and not self.visible(P, frame):
+                continue
+            if not inside and np.any(self.room[t:k + 1] != self.room[t]):
+                continue
+            d = self.s[k] - self.s[t]
+            out.append((typ, P, 1.0 if a0 <= d <= a1 else self.pol["band_w"], typ))
+        return out
+
     def _doorway_nav(self, t, frame):
         """The next room change on the path within 6 m (opening centre, 1.0 m), else a visible door object the path
         passes within 1 m of (its pixel nearest the path)."""
@@ -350,7 +409,9 @@ class Gaze:
             w[types.index("doorway")] *= self.pol["turn_boost"]
         while w.sum() > 0:
             k = int(self.rng.choice(len(types), p=w / w.sum())); w[k] = 0.0; typ = types[k]
-            if typ == "path":
+            if typ in ("path", "travel") and self.pol.get("retry"):
+                cands = self._along(t, frame, typ)
+            elif typ == "path":
                 d0, d1 = self.pol["path_d"]; d = self.rng.uniform(d0, d1); j = int(np.searchsorted(self.s, self.s[t] + d))
                 cands = []
                 if j < len(self.pos):
@@ -379,7 +440,8 @@ class Gaze:
                 ty, tp = look_at(cam, P); A = math.hypot(wrap_deg(ty - yaw), tp - pitch)
                 t2 = min(t + math.ceil((21 + 2.2 * A) / self.dt), len(self.pos) - 1)
                 near = not self.pol.get("a_target") or abs(A - self.A_star) <= max(4.0, 0.75 * self.A_star)
-                if A >= self.pol.get("a_min", 2.0) and near and self.ok(t, P) and self.ok(t2, P):
+                plan = self.plan_head(t, P, t * self.dt - self.dt / 2) if self.pol.get("head") else None
+                if A >= self.pol.get("a_min", 2.0) and near and self.ok(t, P) and self.ok(t2, P, plan):
                     aw = math.exp(-abs(A - self.A_star) / 3.0) if self.pol.get("a_target") else math.exp(-A / A0)
                     ok.append((oid, P, wq * aw, kind, A))
             if ok:
@@ -471,7 +533,9 @@ class Gaze:
 
     def direction(self, t, frame):
         """Gaze (yaw, pitch) for frame t, given the last rendered eye frame (None at t = 0)."""
-        now = t * self.dt; cam = self.cam(t); plim = (self.hpitch[t] + PITCH_LIM[0], self.hpitch[t] + PITCH_LIM[1])
+        now = t * self.dt; cam = self.cam(t)
+        if self.pol.get("head"):
+            self.hpitch[t] = self.hp_at(t)
         if self.sacc is not None and now >= self.sacc["t0"] + self.sacc["dur"]:
             self.sacc = None
         # limits hold on EVERY frame (2026-12-02, George): a fixation (or a saccade) whose target leaves the head-relative
@@ -502,13 +566,15 @@ class Gaze:
                 frm = (wrap_deg(prev[0] - self.hyaw[t - 1]), prev[1] - self.hpitch[t - 1]) if t else None   # eye-in-head
                 self.sacc = dict(t0=now - self.dt / 2, dur=21 + 2.2 * A, frm=frm) if frame is not None else None
                 self.target, self.tid, self.kind = P, oid, kind
+                if self.pol.get("head"):
+                    self.hplan = self.plan_head(t, P, now - self.dt / 2); self.hpitch[t] = self.hp_at(t)
                 self.recent = (self.recent + [oid])[-3:]; self.recent_pts.append(P)
                 self.fix_end = (self.sacc["t0"] + self.sacc["dur"] if self.sacc else now) + self.rng.gamma(4.0, self.pol["fix_ms"] / 4.0)
                 self.log.append(dict(t=t, id=oid, kind=kind, amp_deg=round(A, 2), P=[round(float(x), 3) for x in P],
                                      cause=cause, a_near=None if self.a_near is None else round(self.a_near, 2)))
             else:
                 self.fix_end = now + self.dt                                     # keep fixating, retry next frame
-        ty, tp = look_at(cam, self.target)
+        ty, tp = look_at(cam, self.target); plim = (self.hpitch[t] + PITCH_LIM[0], self.hpitch[t] + PITCH_LIM[1])
         if self.sacc is not None:
             s = min_jerk(min(1.0, (now - self.sacc["t0"]) / self.sacc["dur"]))
             fy, fp = self.sacc["frm"]; ry, rp = wrap_deg(ty - self.hyaw[t]), tp - self.hpitch[t]
@@ -544,10 +610,11 @@ def run_walk(shot, pos, psi, goals, gf, room, pname, rng, head_yaw_deg=None, hea
     body heading with pitch 0 (goalwalks); goalwalks2 passes its planned head yaw / pitch and 15 Hz frames."""
     N = len(pos); g = Gaze(pos, psi, goals, POLICIES[pname], rng, {}); g.room = room; g.goal_t = gf
     if head_yaw_deg is not None:
-        g.hyaw, g.hpitch, g.dt = np.asarray(head_yaw_deg, float), np.asarray(head_pitch_deg, float), dt_ms
+        g.hyaw, g.hpitch, g.dt = np.asarray(head_yaw_deg, float), np.array(head_pitch_deg, float), dt_ms
+        g.hbase = g.hpitch.copy()
     DT = g.dt
     eye = np.zeros((N, thor.H, thor.W, 3), np.uint8); yaw_g = np.zeros(N); pitch_g = np.zeros(N); sacc = np.zeros(N, bool)
-    tid = np.full(N, -1); hits = []; frame = None
+    tid = np.full(N, -1); hits = []; frame = None; lands = {}
     for t in range(N):
         y_, p_, s_ = g.direction(t, frame)
         rgb, seg, dep, c2id = shot(t, y_, p_); g.c2id = c2id
@@ -557,6 +624,9 @@ def run_walk(shot, pos, psi, goals, gf, room, pname, rng, head_yaw_deg=None, hea
         if not s_ and L["kind"] == "object":                             # self-check: target at the centre
             col = tuple(int(v) for v in seg[thor.H // 2, thor.W // 2, :3])
             hits.append(c2id.get(col) == L["id"])
+        if not s_ and len(g.log) - 1 not in lands and L["kind"] != "object":   # landing check: the target point is at the
+            f_ = basis(y_, p_)[0]; zc = (np.asarray(L["P"]) - g.cam(t)) @ f_  # image centre, not hidden (depth 5 % + 5 cm)
+            lands[len(g.log) - 1] = (L["kind"], bool(zc <= dep[thor.H // 2, thor.W // 2] * 1.05 + 0.05))
     fix_frames = np.diff([L["t"] for L in g.log] + [N])
     rel = np.array([wrap_deg(yaw_g[t] - g.hyaw[t]) for t in range(N)]); relp = pitch_g - g.hpitch
     rec = dict(policy=pname, frames=N, dt_ms=round(DT, 1), fixations=len(g.log),
@@ -568,12 +638,17 @@ def run_walk(shot, pos, psi, goals, gf, room, pname, rng, head_yaw_deg=None, hea
                a_near_median=round(float(np.nanmedian([np.nan if L.get("a_near") is None else L["a_near"] for L in g.log[1:]] or [np.nan])), 1),
                kinds={k: sum(L["kind"] == k for L in g.log) for k in {L["kind"] for L in g.log}},
                object_hit_rate=round(float(np.mean(hits)), 3) if hits else None,
+               land_ok={k: [sum(v for kk, v in lands.values() if kk == k), sum(kk == k for kk, _ in lands.values())]
+                        for k in sorted({kk for kk, _ in lands.values()})},
+               head_pitch_deg_pct_10_50_90=[round(float(x), 1) for x in np.percentile(g.hpitch, [10, 50, 90])],
+               eye_in_head_pitch_pct_10_50_90=[round(float(x), 1) for x in np.percentile(pitch_g - g.hpitch, [10, 50, 90])],
                max_abs_gaze_minus_heading=round(float(np.abs(rel).max()), 1),
                eye_in_head_yaw_p99=round(float(np.percentile(np.abs(rel), 99)), 1),
                frac_eye_in_head_over_lim=round(float(np.mean(np.abs(rel) > YAW_LIM)), 4),
                eye_in_head_pitch_range=[round(float(relp.min()), 1), round(float(relp.max()), 1)],
                pitch_range=[round(float(pitch_g.min()), 1), round(float(pitch_g.max()), 1)], saccade_frames=int(sacc.sum()))
     arrays = dict(eye=eye, pos_u=pos, psi_u=psi, yaw_deg=yaw_g, pitch_deg=pitch_g, eye_in_head_deg=np.stack([rel, relp], -1),
+                  head_pitch_deg=g.hpitch.copy(), head_pitch_offset_deg=g.hpitch - g.hbase,
                   saccade=sacc, fix_idx=tid,
                   fix_t=np.array([L["t"] for L in g.log]), amp_deg=np.array([L.get("amp_deg", 0.0) for L in g.log]),
                   targets=np.array([L["P"] for L in g.log]), kinds=np.array([L["kind"] for L in g.log]),
@@ -674,10 +749,11 @@ def cmd_render2(a) -> int:
     the eye rotates in the head under each policy (head-relative limits, 15 Hz). Walks as house:seed (--walks) or every
     plannable walk of --houses. Per walk: <out>/<split>/house_XXXXX/seed_S_<policy>.npz, written via .tmp (resumable).
     Arrays: eye uint8 [N,120,160,3] (the rendered camera); body pos_u [N,2], travel_u (rad); head yaw_u / pitch / roll
-    (rad, as goalwalks2); eye yaw_deg / pitch_deg (camera = eye-in-world, Unity deg, pitch > 0 down), eye_in_head_deg
+    (rad, the goalwalks2 plan); head_pitch_deg [N] = the head pitch actually used (Unity deg, > 0 = down; = degrees(pitch)
+    + head_pitch_offset_deg, the gaze-driven part; offset 0 for policies without `head`); head yaw and roll = plan; eye yaw_deg / pitch_deg (camera = eye-in-world, Unity deg, pitch > 0 down), eye_in_head_deg
     [N,2] (yaw, pitch); saccade, fix_idx; fixations fix_t, amp_deg, targets, kinds, ids; habitat pos_h, cam_h (camera
     heading), head_h (head heading); ego [N-1,4] = camera (dx, dy, dyaw, dpitch), ego_head [N-1,4] = goalwalks2 ego,
-    ego_body [N-1,3]; goal_frames; fps; policy params."""
+    ego_body [N-1,3] (ego_head uses head_pitch_deg); goal_frames; fps; policy params."""
     from . import goalwalks2 as G2
     from .goalwalks import parse_houses
     houses = thor.load_split(a.houses_root, a.split); pols = a.policies.split(","); c = None
@@ -713,10 +789,12 @@ def cmd_render2(a) -> int:
             bb = np.array([thor.to_habitat(x, zz, math.degrees(q)) for (x, zz), q in zip(pos, travel)])
             eb = np.array([thor.to_habitat(x, zz, q)[2] for (x, zz), q in zip(pos, arrays["yaw_deg"])])
             arrays.pop("psi_u")
+            if a.head_frames:                                                    # preview: the head view (head yaw, head
+                arrays["head"] = np.stack([shot(t, math.degrees(yaw[t]), arrays["head_pitch_deg"][t])[0] for t in range(len(pos))])
             tmp = od / f"seed_{seed}_{pname}.tmp.npz"
             np.savez_compressed(tmp, **arrays, travel_u=travel, yaw_u=yaw, pitch=pitch, roll=roll, pos_h=hb[:, :2],
                                 cam_h=eb, head_h=hb[:, 2], ego=ego4(hb[:, :2], eb, arrays["pitch_deg"]),
-                                ego_head=G2.ego4(hb[:, :2], hb[:, 2], pitch),
+                                ego_head=G2.ego4(hb[:, :2], hb[:, 2], np.radians(arrays["head_pitch_deg"])),
                                 ego_body=G2.ego4(bb[:, :2], bb[:, 2], np.zeros(len(pos)))[:, :3], goal_frames=gfa,
                                 fps=G2.FPS, policy=json.dumps(dict(name=pname, **POLICIES[pname], yaw_lim=YAW_LIM,
                                                                    pitch_lim=PITCH_LIM, a0=A0, dt_ms=GW2_DT_MS)))
@@ -786,6 +864,7 @@ def main(argv=None) -> int:
         ap.add_argument("--split", required=True); ap.add_argument("--out", type=Path, required=True)
         ap.add_argument("--walks", default="", help="house:seed,... (preview)"); ap.add_argument("--houses", default="")
         ap.add_argument("--policies", default="objects_in,walker_in"); ap.add_argument("--shard", default="")
+        ap.add_argument("--head-frames", action="store_true", help="also store the head view (preview)")
         return cmd_render2(ap.parse_args(argv[1:]))
     if argv and argv[0] == "index":
         ap = argparse.ArgumentParser(); ap.add_argument("--out", type=Path, required=True, help="render dir")
