@@ -296,6 +296,24 @@ def test_procthor_goalwalks_gaze_config():
     assert m["files"]["fixations"]["url"].endswith(f"{cfg.name}/index/fixations.parquet")
 
 
+
+def test_procthor_goalwalks2_gaze_nav_config():
+    """Pairs walk for walk with goalwalks2-gaze-objects: same layout, head and body stats; nav_rf extras listed."""
+    cfg = get_config("procthor-goalwalks2-gaze-nav"); g2 = get_config("procthor-goalwalks2-gaze-objects")
+    assert cfg.is_video and set(cfg.splits) == set(g2.splits) and not cfg.subsets and set(cfg.stores) == set(g2.stores)
+    m = cfg.metadata
+    for k in ("num_records", "num_train", "num_val", "num_test", "num_frames", "window", "fps_convention", "capture_hz",
+              "default_split_version", "eye_in_head_limits_deg", "base_dataset"):
+        assert m[k] == g2.metadata[k]
+    s = m["stats"]
+    assert set(s) == set(g2.metadata["stats"])
+    assert s["egomotion_head_4dof"] == g2.metadata["stats"]["egomotion_head_4dof"]
+    assert s["egomotion_body"] == g2.metadata["stats"]["egomotion_body"]
+    assert tuple(s["egomotion"]["mean"]) == tuple(s["egomotion_4dof"]["mean"][:3])
+    assert m["gaze_policy"] == "nav_rf" and len(m["seg_classes"]) == 5 and m["target_kinds"][0] == "ahead"
+    f = m["files"]["fixations"]
+    assert f["url"].endswith(f"{cfg.name}/index/fixations.parquet") and f["bytes"] > 0 and len(f["sha256"]) == 64
+
 def test_store_part_picks_folder_store():
     parts = {"train": "s3://b/x-train", "val": "s3://b/x-val", "test": "s3://b/x-test"}
     split = pd.DataFrame({"clip_id": ["train/h0/s0", "train/h1/s0", "val/h2/s0", "test/h3/s0", "val/h4/s0"],

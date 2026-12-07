@@ -10,5 +10,6 @@ from . import procthor_routes
 from . import procthor_goalwalks
 from . import procthor_goalwalks2
 from . import procthor_goalwalks2_gaze
+from . import procthor_goalwalks2_gaze_nav
 from . import procthor_goalwalks_gaze
 from . import exploring_objects

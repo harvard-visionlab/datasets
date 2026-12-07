@@ -2,6 +2,20 @@
 
 All notable changes to this project are documented here.
 
+## [0.32.0] - 2026-12-07
+
+### Added
+- procthor-goalwalks2-gaze-nav: the 23,789 procthor-goalwalks2-objects walks seen through an eye with a navigation
+  gaze policy (`nav_rf`): targets drawn from path 1.5–3 m ahead, travel direction, next doorway, obstacle near the
+  path, wall–floor junction, objects without wall art (25/25/15/15/10/10 %); distance retry along the path; floor
+  targets released within 1.5 m. Eye mechanics, limits, record schema and fixation table as
+  procthor-goalwalks2-gaze-objects, pairing walk for walk by `clip_id`. New per-frame fields `seg_share` float16
+  [1000, 5] (`metadata["seg_classes"]`) and `target_kind` int8 (`metadata["target_kinds"]`); per-walk
+  `seg_*_mean` columns. Floor 30.5 % of the frame (gaze-objects 18.5 %), no wall-art fixations, camera pitch median
+  22° (p99 46°), saccade median 21.5°, 0 frames over the limits. Every store verified (arrays equal the render; head
+  poses equal goalwalks2; PSNR 42.0 dB mean). Card `cards/procthor-goalwalks2-gaze-nav.md`; prep `gaze.py` (render2,
+  nav_rf), `goalwalks2_gaze_build.py --variant goalwalks2-nav`. Private S3, lab_storage master, shared netscratch.
+
 ## [0.31.0] - 2026-12-05
 
 ### Added
