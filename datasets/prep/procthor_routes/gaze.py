@@ -167,6 +167,27 @@ for _n, (_m, _lo, _hi) in {"3": (3.0, 1.0, 5.0), "7": (7.0, 2.0, 10.0), "12": (1
     POLICIES[f"obj_a{_n}p"] = dict(POLICIES[f"obj_a{_n}"], carry=True)
 # carried variants (obj_aNp): a limit-forced saccade stays in the window; with no object there the eye stays at its
 # limit and is carried by the head (no saccade; logged once as kind "carried") until an object enters the window
+# coordinated and jitter policies (2026-12-08, George via tjepa-redux, after the obj_aN preview: no pinned or unsteered
+# views). goalwalks bodies are tortuous (heading turns at the 8.6 deg/frame maximum on ~57 % of frames, median 43 deg/s
+# net; the path 1-2 m ahead is beyond the +-40 deg eye range about half the time), so turn saccades stay large. head =
+# goalwalks heading (= body; goalwalks has no separate head), so these walks pair with 7c / 7h exactly.
+# coord_aN: gaze leads the body. Targets: (a) timed (fixation time up, Gamma mean 300 ms): an object part in the
+#   amplitude window (as obj_aN) whose direction is within dir_win deg of the travel heading or of the path up_d m
+#   ahead; none -> the path ahead ("timer-fallback"); (b) "turn": the path up_d m ahead is > turn_thr deg from the
+#   current target; (c) "recentre": |eye-in-head yaw| > rec_at; (d) "limit": the target left the range. (b)-(d) and
+#   fallbacks pick a path point 0.8-3 m ahead (travel point at 1 m height, or floor point >= 1.5 m away) that is in
+#   range at landing, preferring the furthest along (weight d^2), visible if in frame, else in the walker's room; none ->
+#   a point 3 m away in the upcoming direction clamped to +-30 deg of the head ("heading"). Turn / recentre wait >= 2
+#   frames into a fixation. Never holds in place; turn parameters are identical at every level (only the window differs).
+# jit_aN: no targets, head-locked on the goalwalks heading: hold centre (Gamma shape 4, mean ctr_ms, >= 2 frames), jump
+#   out A ~ lognormal(median N, 0.25) in [a_min, a_max] (direction mixture DIRS), hold out (mean out_ms, >= 2 frames),
+#   jump back to centre; minimum-jerk saccades 21 + 2.2 A ms.
+for _n, (_m, _lo, _hi) in {"3": (3.0, 1.0, 5.0), "7": (7.0, 2.0, 10.0), "12": (12.0, 3.0, 18.0)}.items():
+    POLICIES[f"coord_a{_n}"] = dict(fix_ms=300, erode=2, window=True, coord=True, a_target=_m, a_sig=0.25, a_min=_lo,
+                                    a_max=_hi, ior=0, dir_win=25.0, up_d=1.3, path_d=(0.8, 3.0), rec_at=30.0,
+                                    turn_thr=30.0, min_hold=2, clamp=30.0, floor_release=1.5)
+    POLICIES[f"jit_a{_n}"] = dict(jitter=True, fix_ms=300, a_target=_m, a_sig=0.25, a_min=_lo, a_max=_hi, out_ms=300.0,
+                                  ctr_ms=600.0, min_hold=2, dirs=DIRS)
 # per-frame segmentation shares of the eye frame (seg_share [N, 5], float16, rows sum to 1): floor (ids floor* / room*),
 # wall (wall*), door (door*: doors, doorways, frames), furniture (FURNITURE object types), other (everything else: ceiling,
 # windows, wall art, small objects, unlabelled pixels)
@@ -598,8 +619,140 @@ class Gaze:
         w = np.array([c[2] for c in ok]); c = ok[self.rng.choice(len(ok), p=w / w.sum())]
         return c
 
+    # ---- coord / jitter (see POLICIES) ----
+    def _up_yaw(self, t):
+        k = min(int(np.searchsorted(self.s, self.s[t] + self.pol["up_d"])), len(self.pos) - 1)
+        v = self.pos[k] - self.pos[t]
+        return math.degrees(math.atan2(v[0], v[1])) if np.hypot(*v) > 0.3 else self.hyaw[t]
+
+    def _seen_ok(self, t, k, P, frame):
+        """In frame: visible (not occluded); out of frame: the path point is in the walker's room."""
+        cam, yaw, pitch = frame[:3]; ij = project(cam, yaw, pitch, P)
+        if ij is not None and 0 <= round(ij[0]) < thor.H and 0 <= round(ij[1]) < thor.W:
+            return self.visible(P, frame)
+        return self.room is None or self.room[k] == self.room[t]
+
+    def _pick(self, t, frame, cands):
+        """(oid, P, w, kind) -> in range now and at landing; returns (oid, P, w, kind, A) drawn by weight, or None."""
+        cam, yaw, pitch = frame[:3]; ok = []
+        for oid, P, w, kind in cands:
+            ty, tp = look_at(cam, P); A = math.hypot(wrap_deg(ty - yaw), tp - pitch)
+            t2 = min(t + math.ceil((21 + 2.2 * A) / self.dt), len(self.pos) - 1)
+            if A >= 0.5 and self.ok(t, P) and self.ok(t2, P):
+                ok.append((oid, P, w, kind, A))
+        if not ok:
+            return None
+        w = np.array([c[2] for c in ok]); return ok[self.rng.choice(len(ok), p=w / w.sum())]
+
+    def _path_ahead(self, t, frame):
+        cands = []; d0, d1 = self.pol["path_d"]
+        for d in np.arange(d0, d1 + 1e-6, 0.25):
+            k = int(np.searchsorted(self.s, self.s[t] + d))
+            if k >= len(self.pos):
+                break
+            for kind, y in (("travel", 1.0), ("path", 0.0)):
+                P = np.array([self.pos[k, 0], y, self.pos[k, 1]])
+                if self._seen_ok(t, k, P, frame):
+                    cands.append((kind, P, float(d) ** 2, kind))
+        c = self._pick(t, frame, cands)
+        if c is not None:
+            return c
+        rel = float(np.clip(wrap_deg(self._up_yaw(t) - self.hyaw[t]), -self.pol["clamp"], self.pol["clamp"]))
+        h = math.radians(self.hyaw[t] + rel); P = self.cam(t) + 3.0 * np.array([math.sin(h), 0.0, math.cos(h)])
+        cam, yaw, pitch = frame[:3]; ty, tp = look_at(cam, P)
+        return ("heading", P, 1.0, "heading", math.hypot(wrap_deg(ty - yaw), tp - pitch))
+
+    def _coord_objects(self, t, frame):
+        self.A_star = float(np.clip(self.rng.lognormal(math.log(self.pol["a_target"]), self.pol["a_sig"]), self.pol["a_min"], self.pol["a_max"]))
+        cam = frame[0]; up = self._up_yaw(t); dw = self.pol["dir_win"]; cands = []
+        for oid, P, w, kind in self._objects(t, frame):
+            ty = look_at(cam, P)[0]
+            if min(abs(wrap_deg(ty - self.hyaw[t])), abs(wrap_deg(ty - up))) <= dw:
+                cands.append((oid, P, w, kind))
+        c = self._pick(t, frame, cands)
+        return c if c is not None and c[4] <= self.pol["a_max"] + 1e-6 else None
+
+    def _start(self, t, now, frame, c, cause):
+        oid, P, _, kind, A = c
+        if frame is not None:
+            prev = (frame[1], frame[2])
+            frm = (wrap_deg(prev[0] - self.hyaw[t - 1]), prev[1] - self.hpitch[t - 1]) if t else (0.0, 0.0)
+            self.sacc = dict(t0=now - self.dt / 2, dur=21 + 2.2 * A, frm=frm)
+        self.target, self.tid, self.kind = P, oid, kind; self.recent = (self.recent + [oid])[-3:]; self.recent_pts.append(P)
+        t_end = self.sacc["t0"] + self.sacc["dur"] if self.sacc else now
+        self.fix_start = t_end; self.fix_end = t_end + self.rng.gamma(4.0, self.pol["fix_ms"] / 4.0)
+        self.log.append(dict(t=t, id=oid, kind=kind, amp_deg=round(A, 2), P=[round(float(x), 3) for x in P], cause=cause, a_near=None))
+
+    def _aim(self, t, now):
+        cam = self.cam(t); ty, tp = look_at(cam, self.target); plim = (self.hpitch[t] + PITCH_LIM[0], self.hpitch[t] + PITCH_LIM[1])
+        if self.sacc is not None:
+            s_ = min_jerk(min(1.0, (now - self.sacc["t0"]) / self.sacc["dur"]))
+            fy, fp = self.sacc["frm"]; ry, rp = wrap_deg(ty - self.hyaw[t]), tp - self.hpitch[t]
+            return self.hyaw[t] + fy + s_ * (ry - fy), float(np.clip(self.hpitch[t] + fp + s_ * (rp - fp), *plim)), True
+        return ty, float(np.clip(tp, *plim)), False
+
+    def direction_coord(self, t, frame):
+        now = t * self.dt; cam = self.cam(t)
+        if self.sacc is not None and now >= self.sacc["t0"] + self.sacc["dur"]:
+            self.sacc = None
+        if frame is None:                                                      # start: 3 m ahead along the heading
+            h = math.radians(self.hyaw[t]); P = cam + 3.0 * np.array([math.sin(h), 0.0, math.cos(h)])
+            self._start(t, now, None, ("heading", P, 1.0, "heading", 0.0), "start")
+            return self._aim(t, now)
+        lost = not self.ok(t, self.target); cause = None
+        if lost:
+            cause = "limit"
+        elif self.sacc is None:
+            held = now - self.fix_start >= self.pol["min_hold"] * self.dt
+            eih = wrap_deg(look_at(cam, self.target)[0] - self.hyaw[t])
+            if held and abs(eih) > self.pol["rec_at"]:
+                cause = "recentre"
+            elif held and abs(wrap_deg(look_at(cam, self.target)[0] - self._up_yaw(t))) > self.pol["turn_thr"]:
+                cause = "turn"
+            elif now >= self.fix_end:
+                cause = "timer"
+        if cause is not None:
+            c = self._coord_objects(t, frame) if cause == "timer" else None
+            if c is None:
+                c = self._path_ahead(t, frame)
+                if cause == "timer":
+                    cause = "timer-fallback"
+            self._start(t, now, frame, c, cause)
+        return self._aim(t, now)
+
+    def direction_jitter(self, t, frame):
+        now = t * self.dt; pol = self.pol; hold = lambda ms: max(pol["min_hold"] * self.dt, self.rng.gamma(4.0, ms / 4.0))
+        if t == 0:
+            self.joff = (0.0, 0.0); self.jsac = None; self.jnext = hold(pol["ctr_ms"]); self.jout = False
+            self.log.append(dict(t=0, id="centre", kind="centre", amp_deg=0.0, P=[0.0, 0.0, 0.0], cause="start", a_near=None))
+        if self.jsac is not None and now >= self.jsac["t0"] + self.jsac["dur"]:
+            self.jsac = None
+        if self.jsac is None and now >= self.jnext:
+            frm = self.joff
+            if not self.jout:
+                A = float(np.clip(self.rng.lognormal(math.log(pol["a_target"]), pol["a_sig"]), pol["a_min"], pol["a_max"]))
+                dirs, w = [d for d, _ in pol["dirs"]], np.array([q for _, q in pol["dirs"]])
+                d = dirs[self.rng.choice(len(dirs), p=w / w.sum())]
+                th = math.radians(self.rng.uniform(0, 360) if d is None else d + math.degrees(self.rng.vonmises(0.0, 6.0)))
+                to = (A * math.cos(th), -A * math.sin(th)); kind = "out"
+            else:
+                to = (0.0, 0.0); A = math.hypot(*frm); kind = "centre"
+            self.jout = not self.jout; self.joff = to
+            self.jsac = dict(t0=now - self.dt / 2, dur=21 + 2.2 * A, frm=frm, to=to)
+            self.jnext = self.jsac["t0"] + self.jsac["dur"] + hold(pol["out_ms"] if self.jout else pol["ctr_ms"])
+            h = math.radians(self.hyaw[t] + to[0]); P = self.cam(t) + 5.0 * np.array([math.sin(h), 0.0, math.cos(h)])
+            self.log.append(dict(t=t, id=kind, kind=kind, amp_deg=round(A, 2), P=[round(float(x), 3) for x in P], cause="timer", a_near=None))
+        if self.jsac is not None:
+            s_ = min_jerk(min(1.0, (now - self.jsac["t0"]) / self.jsac["dur"])); (fy, fp), (ty, tp) = self.jsac["frm"], self.jsac["to"]
+            return self.hyaw[t] + fy + s_ * (ty - fy), self.hpitch[t] + fp + s_ * (tp - fp), True
+        return self.hyaw[t] + self.joff[0], self.hpitch[t] + self.joff[1], False
+
     def direction(self, t, frame):
         """Gaze (yaw, pitch) for frame t, given the last rendered eye frame (None at t = 0)."""
+        if self.pol.get("coord"):
+            return self.direction_coord(t, frame)
+        if self.pol.get("jitter"):
+            return self.direction_jitter(t, frame)
         now = t * self.dt; cam = self.cam(t)
         if self.pol.get("head"):
             self.hpitch[t] = self.hp_at(t)
@@ -691,12 +844,12 @@ def run_walk(shot, pos, psi, goals, gf, room, pname, rng, head_yaw_deg=None, hea
         g.hbase = g.hpitch.copy()
     DT = g.dt
     eye = np.zeros((N, thor.H, thor.W, 3), np.uint8); yaw_g = np.zeros(N); pitch_g = np.zeros(N); sacc = np.zeros(N, bool)
-    tid = np.full(N, -1); hits = []; frame = None; lands = {}; segsh = np.zeros((N, 5), np.float16)
+    tid = np.full(N, -1); hits = []; frame = None; lands = {}; segsh = np.zeros((N, 5), np.float16); cid = []
     for t in range(N):
         y_, p_, s_ = g.direction(t, frame)
         rgb, seg, dep, c2id = shot(t, y_, p_); g.c2id = c2id
         eye[t], yaw_g[t], pitch_g[t], sacc[t], tid[t] = rgb, y_, p_, s_, len(g.log) - 1
-        segsh[t] = seg_shares(seg, c2id)
+        segsh[t] = seg_shares(seg, c2id); cid.append(str(c2id.get(tuple(int(v) for v in seg[thor.H // 2, thor.W // 2, :3]), "")))
         frame = (g.cam(t), y_, p_, rgb, seg, dep)
         L = g.log[-1]
         if not s_ and L["kind"] == "object":                             # self-check: target at the centre
@@ -727,7 +880,7 @@ def run_walk(shot, pos, psi, goals, gf, room, pname, rng, head_yaw_deg=None, hea
                pitch_range=[round(float(pitch_g.min()), 1), round(float(pitch_g.max()), 1)], saccade_frames=int(sacc.sum()))
     arrays = dict(eye=eye, pos_u=pos, psi_u=psi, yaw_deg=yaw_g, pitch_deg=pitch_g, eye_in_head_deg=np.stack([rel, relp], -1),
                   head_pitch_deg=g.hpitch.copy(), head_pitch_offset_deg=g.hpitch - g.hbase, seg_share=segsh,
-                  target_kind=np.array([g.log[i]["kind"] for i in tid]),
+                  target_kind=np.array([g.log[i]["kind"] for i in tid]), centre_id=np.array(cid), head_yaw_deg=g.hyaw.copy(),
                   saccade=sacc, fix_idx=tid,
                   fix_t=np.array([L["t"] for L in g.log]), amp_deg=np.array([L.get("amp_deg", 0.0) for L in g.log]),
                   targets=np.array([L["P"] for L in g.log]), kinds=np.array([L["kind"] for L in g.log]),
