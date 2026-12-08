@@ -164,6 +164,9 @@ for _n, (_m, _lo, _hi) in {"3": (3.0, 1.0, 5.0), "7": (7.0, 2.0, 10.0), "12": (1
     POLICIES[f"obj_a{_n}"] = dict(fix_ms=300, p_path=0.0, p_goal=0.0, erode=2, window=True, a_target=_m, a_sig=0.25,
                                   a_min=_lo, a_max=_hi, ior=0)
     POLICIES[f"obj_a{_n}x"] = dict(POLICIES[f"obj_a{_n}"], limit_free=True)
+    POLICIES[f"obj_a{_n}p"] = dict(POLICIES[f"obj_a{_n}"], carry=True)
+# carried variants (obj_aNp): a limit-forced saccade stays in the window; with no object there the eye stays at its
+# limit and is carried by the head (no saccade; logged once as kind "carried") until an object enters the window
 # per-frame segmentation shares of the eye frame (seg_share [N, 5], float16, rows sum to 1): floor (ids floor* / room*),
 # wall (wall*), door (door*: doors, doorways, frames), furniture (FURNITURE object types), other (everything else: ceiling,
 # windows, wall art, small objects, unlabelled pixels)
@@ -263,7 +266,7 @@ class Gaze:
         self.s = np.r_[0.0, np.cumsum(np.linalg.norm(np.diff(pos_u, axis=0), axis=1))]   # metres walked
         self.recent, self.recent_pts = [], []; self.target = None; self.tid = None; self.kind = None
         self.room, self.goal_t = None, None                                     # set by the caller
-        self.fix_end = -1.0; self.sacc = None; self.log = []; self.free = False   # free: limit-forced catch-up (obj_aNx)
+        self.fix_end = -1.0; self.sacc = None; self.log = []; self.free = False; self.carry = False   # free: limit-forced catch-up (obj_aNx)
         # the eye rotates in the HEAD: limits and the look-ahead fallback are relative to head yaw / pitch (deg). goalwalks:
         # head = body heading, pitch 0; goalwalks2 (gaze2): the planned head yaw / pitch, frames at 15 Hz
         self.hyaw, self.hpitch, self.dt = np.degrees(psi_u), np.zeros(len(psi_u)), DT_MS
@@ -605,11 +608,20 @@ class Gaze:
         # limits hold on EVERY frame (2026-12-02, George): a fixation (or a saccade) whose target leaves the head-relative
         # limits ends at once with a saccade to a target in range; saccades run in eye-in-head coordinates (start = last
         # frame's eye-in-head, end = the target's eye-in-head now), so every frame stays inside the limit box
-        lost = self.target is None or not self.ok(t, self.target)
+        lost = self.carry or self.target is None or not self.ok(t, self.target)
         if lost or (self.sacc is None and now >= self.fix_end):
             cause = "start" if self.target is None else ("limit" if lost else "timer"); self.a_near = None
             self.free = bool(self.pol.get("limit_free")) and cause == "limit"
             c = self.choose(t, frame) if frame is not None else None
+            if c is None and self.pol.get("carry") and cause == "limit" and frame is not None:   # carried at the limit
+                ey = float(np.clip(wrap_deg(frame[1] - self.hyaw[t - 1]), -YAW_LIM, YAW_LIM))
+                ep = float(np.clip(frame[2] - self.hpitch[t - 1], *PITCH_LIM))
+                if not self.carry:
+                    self.carry = True; self.sacc = None; self.recent_pts.append(self.target)
+                    self.log.append(dict(t=t, id="carried", kind="carried", amp_deg=0.0, P=[round(float(x), 3) for x in self.target],
+                                         cause=cause, a_near=None))
+                return self.hyaw[t] + ey, self.hpitch[t] + ep, False
+            self.carry = False
             if c is None and (self.target is None or not self.ok(t, self.target)):   # start / nothing valid: look ahead
                 h = math.radians(self.hyaw[t])                                   # 5 m straight ahead along the head yaw
                 P = self.cam(t) + 5.0 * np.array([math.sin(h), 0.0, math.cos(h)])   # (the path can turn back within 5 m)
