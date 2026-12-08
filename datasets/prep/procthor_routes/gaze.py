@@ -152,6 +152,18 @@ POLICIES["nav_r15"] = dict(POLICIES["nav_r"], path_d2=(1.5, 4.0))
 # horizontally is not eligible, and a fixation on one ends when the walker comes that close (caps floor-gaze depression
 # at ~atan(1.454 / 1.5) = 44 deg; look-ahead ~2 m on flat ground: Matthis et al. 2018)
 POLICIES["nav_rf"] = dict(POLICIES["nav_r"], floor_release=1.5)
+# amplitude-window objects policies (2026-12-08, tjepa-redux / George: saccade-size dose-response on procthor-goalwalks;
+# ONLY the amplitude changes vs objects_in). Each saccade draws A* ~ lognormal(median a_target, a_sig) clipped to
+# [a_min, a_max]; every visible object offers its interior pixel (erode 2) closest to A* within [a_min, a_max] (object
+# parts: the same object may be fixated again at another point, ior 0), weight sqrt(area) x exp(-|A - A*| / (0.25 A*)).
+# Nothing in the window on a timed saccade: keep fixating (retry every frame). Limit-forced saccades (the head turned the
+# target out of range): capped variants (obj_aN) stay in the window and, with no object there, step a_max toward
+# straight ahead; catch-up variants (obj_aNx) choose as objects_in (exp(-A / 12 deg), no cap), like the combined
+# eye-head gaze shifts people make in turns.
+for _n, (_m, _lo, _hi) in {"3": (3.0, 1.0, 5.0), "7": (7.0, 2.0, 10.0), "12": (12.0, 3.0, 18.0)}.items():
+    POLICIES[f"obj_a{_n}"] = dict(fix_ms=300, p_path=0.0, p_goal=0.0, erode=2, window=True, a_target=_m, a_sig=0.25,
+                                  a_min=_lo, a_max=_hi, ior=0)
+    POLICIES[f"obj_a{_n}x"] = dict(POLICIES[f"obj_a{_n}"], limit_free=True)
 # per-frame segmentation shares of the eye frame (seg_share [N, 5], float16, rows sum to 1): floor (ids floor* / room*),
 # wall (wall*), door (door*: doors, doorways, frames), furniture (FURNITURE object types), other (everything else: ceiling,
 # windows, wall art, small objects, unlabelled pixels)
@@ -251,7 +263,7 @@ class Gaze:
         self.s = np.r_[0.0, np.cumsum(np.linalg.norm(np.diff(pos_u, axis=0), axis=1))]   # metres walked
         self.recent, self.recent_pts = [], []; self.target = None; self.tid = None; self.kind = None
         self.room, self.goal_t = None, None                                     # set by the caller
-        self.fix_end = -1.0; self.sacc = None; self.log = []
+        self.fix_end = -1.0; self.sacc = None; self.log = []; self.free = False   # free: limit-forced catch-up (obj_aNx)
         # the eye rotates in the HEAD: limits and the look-ahead fallback are relative to head yaw / pitch (deg). goalwalks:
         # head = body heading, pitch 0; goalwalks2 (gaze2): the planned head yaw / pitch, frames at 15 Hz
         self.hyaw, self.hpitch, self.dt = np.degrees(psi_u), np.zeros(len(psi_u)), DT_MS
@@ -306,16 +318,26 @@ class Gaze:
         inv = inv.reshape(thor.H, thor.W); cands = []
         for k, (col, n) in enumerate(zip(cols, cnt)):
             oid = self.c2id.get(tuple(int(v) for v in col))
-            if n < 12 or oid is None or oid.lower().startswith(STRUCT) or oid in self.recent[len(self.recent) - self.pol.get("ior", 3):]:
+            if n < 12 or oid is None or oid.lower().startswith(STRUCT) or oid in self.recent[len(self.recent) - (3 if self.free else self.pol.get("ior", 3)):]:
                 continue
             ii, jj = np.nonzero(inv == k)
-            if self.pol.get("a_max"):                                          # a random mask pixel 2..a_max deg away
+            if self.pol.get("window") and not self.free:                       # interior pixel closest to A* in the window
+                ii, jj = np.nonzero(interior(inv == k, self.pol.get("erode", 2)))
+                ang = np.degrees(np.arctan(np.hypot(ii + 0.5 - thor.H / 2, jj + 0.5 - thor.W / 2) / F))
+                sel = np.nonzero((ang >= self.pol["a_min"]) & (ang <= self.pol["a_max"]))[0]
+                if not len(sel):
+                    continue
+                m = sel[int(np.argmin(np.abs(ang[sel] - self.A_star)))]
+                P = backproject(cam, yaw, pitch, ii[m], jj[m], float(dep[ii[m], jj[m]]))
+                cands.append((oid, P, math.sqrt(n) * math.exp(-abs(ang[m] - self.A_star) / (0.25 * self.A_star)), "object"))
+                continue
+            if self.pol.get("a_max") and not self.pol.get("window"):                                          # a random mask pixel 2..a_max deg away
                 ang = np.degrees(np.arctan(np.hypot(ii + 0.5 - thor.H / 2, jj + 0.5 - thor.W / 2) / F))
                 sel = np.nonzero((ang >= 2.0) & (ang <= self.pol["a_max"]))[0]
                 if not len(sel):
                     continue
                 wq = np.exp(-ang[sel] / self.pol.get("a0", A0)); m = sel[self.rng.choice(len(sel), p=wq / wq.sum())]
-            elif self.pol.get("a_target"):                                     # interior mask pixel closest to A*
+            elif self.pol.get("a_target") and not self.pol.get("window"):      # interior mask pixel closest to A*
                 ii, jj = np.nonzero(interior(inv == k, self.pol.get("erode", 2)))
                 ang = np.degrees(np.arctan(np.hypot(ii + 0.5 - thor.H / 2, jj + 0.5 - thor.W / 2) / F))
                 m = int(np.argmin(np.abs(ang - self.A_star)))
@@ -324,7 +346,7 @@ class Gaze:
                 continue
             else:
                 ci, cj = ii.mean(), jj.mean()
-                if self.pol.get("erode"):                                      # interior pixels only
+                if self.pol.get("erode"):                                      # (window policies' catch-up: objects_in)                                      # interior pixels only
                     ii, jj = np.nonzero(interior(inv == k, self.pol["erode"]))
                 m = np.argmin((ii - ci) ** 2 + (jj - cj) ** 2)                 # mask pixel nearest its centroid
             P = backproject(cam, yaw, pitch, ii[m], jj[m], float(dep[ii[m], jj[m]]))
@@ -538,6 +560,8 @@ class Gaze:
         pol = self.pol
         if pol.get("a_target"):
             self.A_star = float(self.rng.lognormal(math.log(pol["a_target"]), pol["a_sig"]))
+            if pol.get("window"):
+                self.A_star = float(np.clip(self.A_star, pol["a_min"], pol["a_max"]))
         if pol.get("nav"):
             ok = self._nav(t, frame); self.a_near = min((c_[4] for c_ in ok), default=None)
             if not ok:
@@ -556,13 +580,13 @@ class Gaze:
                 cands = self._goal(t, frame)
             if not cands:
                 cands = self._objects(t, frame)
-        ok = []
+        ok = []; a_lo, a_hi = (2.0, 360.0) if self.free else (pol.get("a_min", 2.0), pol.get("a_max", 360.0))
         for oid, P, w, kind in cands:
             ty, tp = look_at(cam, P); A = math.hypot(wrap_deg(ty - yaw), tp - pitch)
             t2 = min(t + math.ceil((21 + 2.2 * A) / self.dt), len(self.pos) - 1)   # still in range when the saccade lands
-            if A >= pol.get("a_min", 2.0) and A <= pol.get("a_max", 360.0) and self.ok(t, P) and self.ok(t2, P):
-                ok.append((oid, P, w * (1.0 if pol.get("a_target") else math.exp(-A / pol.get("a0", A0))), kind, A))
-        if not ok and pol.get("a_target"):                                      # nothing in reach: jump A* to any surface
+            if a_lo <= A <= a_hi and self.ok(t, P) and self.ok(t2, P):
+                ok.append((oid, P, w * (1.0 if pol.get("a_target") and not self.free else math.exp(-A / pol.get("a0", A0))), kind, A))
+        if not ok and pol.get("a_target") and not pol.get("window"):                                      # nothing in reach: jump A* to any surface
             for oid, P, w, kind in self._random(t, frame, A_fix=self.A_star, kind="scene"):
                 ty, tp = look_at(cam, P); ok.append((oid, P, 1.0, kind, math.hypot(wrap_deg(ty - yaw), tp - pitch)))
         self.a_near = min((c_[4] for c_ in ok), default=None)                  # nearest eligible target (diagnostic)
@@ -584,13 +608,14 @@ class Gaze:
         lost = self.target is None or not self.ok(t, self.target)
         if lost or (self.sacc is None and now >= self.fix_end):
             cause = "start" if self.target is None else ("limit" if lost else "timer"); self.a_near = None
+            self.free = bool(self.pol.get("limit_free")) and cause == "limit"
             c = self.choose(t, frame) if frame is not None else None
             if c is None and (self.target is None or not self.ok(t, self.target)):   # start / nothing valid: look ahead
                 h = math.radians(self.hyaw[t])                                   # 5 m straight ahead along the head yaw
                 P = self.cam(t) + 5.0 * np.array([math.sin(h), 0.0, math.cos(h)])   # (the path can turn back within 5 m)
                 A = 0.0 if frame is None else math.hypot(wrap_deg(look_at(cam, P)[0] - frame[1]), look_at(cam, P)[1] - frame[2])
                 c = ("ahead", P, 1.0, "ahead", A)
-                am = self.pol.get("a_max")
+                am = None if self.free else self.pol.get("a_max")
                 if am and frame is not None and A > am:                          # step at most a_max toward ahead
                     ay, ap = look_at(cam, P); f_ = am / A
                     ny, npch = frame[1] + f_ * wrap_deg(ay - frame[1]), frame[2] + f_ * (ap - frame[2])
