@@ -26,6 +26,8 @@ with floor release), plus per-frame seg_share float16[1000,5] (SEG_CLASSES share
 int8[1000] (index into NAV_KINDS); walks.parquet adds per-walk seg_share means.
 goalwalks variant: the goalwalks camera has no separate head, so head_headings = body_headings = goalwalks' headings
 (the planned body heading), head_pitches = head_rolls = 0; one frame = gaze.DT_MS = 88.5 ms (0.115 m at 1.3 m/s).
+goalwalks-jit7 / goalwalks-coord7 variants (procthor-goalwalks-gaze-jit7 / -coord7): the goalwalks variant under policy
+jit_a7 (head-locked out-and-back jumps, ~7 deg) / coord_a7 (coordinated eye-head-body gaze, ~7 deg target-to-target).
 """
 from __future__ import annotations
 
@@ -63,6 +65,14 @@ VARIANTS = {   # dataset, base dataset, base store name, frames per second of si
                       base_store=lambda f: gw_store("objects", f), hz=1000.0 / (0.115 / 1.3 * 1000),
                       same=(("positions", "positions"), ("head_headings", "headings")),
                       source="procthor_routes.gaze render (objects_in) on procthor-goalwalks plans"),
+    "goalwalks-jit7": dict(dataset="procthor-goalwalks-gaze-jit7", base="procthor-goalwalks-objects",
+                           base_store=lambda f: gw_store("objects", f), hz=1000.0 / (0.115 / 1.3 * 1000),
+                           same=(("positions", "positions"), ("head_headings", "headings")),
+                           source="procthor_routes.gaze render (jit_a7) on procthor-goalwalks plans", policy="jit_a7"),
+    "goalwalks-coord7": dict(dataset="procthor-goalwalks-gaze-coord7", base="procthor-goalwalks-objects",
+                             base_store=lambda f: gw_store("objects", f), hz=1000.0 / (0.115 / 1.3 * 1000),
+                             same=(("positions", "positions"), ("head_headings", "headings")),
+                             source="procthor_routes.gaze render (coord_a7) on procthor-goalwalks plans", policy="coord_a7"),
 }
 VARIANT = "goalwalks2"; V = VARIANTS[VARIANT]; DATASET = V["dataset"]; CAPTURE_HZ = V["hz"]
 
