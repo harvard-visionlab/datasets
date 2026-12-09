@@ -2,6 +2,21 @@
 
 All notable changes to this project are documented here.
 
+## [0.33.0] - 2026-12-09
+
+### Added
+- procthor-goalwalks-gaze-jit7: the 23,968 procthor-goalwalks-objects walks seen through an eye with the jitter
+  policy `jit_a7`: no targets; the eye rests on the walking direction (mean 600 ms) and jumps out by a lognormal
+  amplitude (median 7°, 2–10°) and back (mean 300 ms out), minimum-jerk saccades. Record schema, time base, limits
+  and fixation table as procthor-goalwalks-gaze-objects, pairing walk for walk by `clip_id`; head and body stats
+  identical. Saccade median 7.0° (max 10°), 181 fixations per walk, eye-in-head yaw ≤ 10°, 0 frames over the
+  limits. Every store verified (arrays equal the render; positions and head headings equal goalwalks; PSNR 42.5 dB
+  mean). Card `cards/procthor-goalwalks-gaze-jit7.md`; prep `gaze.py render --policies jit_a7`,
+  `goalwalks2_gaze_build.py --variant goalwalks-jit7` (the `goalwalks-coord7` variant is in place for the coordinated
+  7° set). Private S3, lab_storage master, shared netscratch.
+- `gaze.py`: amplitude-window, coordinated (`coord_a{3,7,12}`) and jitter (`jit_a{3,7,12}`) policies; per-frame
+  `centre_id`, `head_yaw_deg` in renders.
+
 ## [0.32.0] - 2026-12-07
 
 ### Added
