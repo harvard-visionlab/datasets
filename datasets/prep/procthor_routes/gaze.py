@@ -188,6 +188,25 @@ for _n, (_m, _lo, _hi) in {"3": (3.0, 1.0, 5.0), "7": (7.0, 2.0, 10.0), "12": (1
                                     turn_thr=30.0, min_hold=2, clamp=30.0, floor_release=1.5)
     POLICIES[f"jit_a{_n}"] = dict(jitter=True, fix_ms=300, a_target=_m, a_sig=0.25, a_min=_lo, a_max=_hi, out_ms=300.0,
                                   ctr_ms=600.0, min_hold=2, dirs=DIRS)
+# eye-head-body policies (2026-12-11, George via tjepa-redux: naturalistic eye -> head -> body coordination, human walking
+# saccade sizes (Bahill et al. 1975) emerging from the rules, no caps). Same 7c walks (positions, pacing); the HEAD is no
+# longer goalwalks' heading (which turns 8.6 deg/frame on ~60 % of frames) but is simulated:
+#   head: first-order follow (tau_head s) of blend(direction of the path head_d m ahead, current gaze; w_gaze) -> big
+#     reorientations ride on the head, the head follows where the eye went, and leads the body (= travel direction).
+#   eye: fixates world points (visible objects, doorways, path points 1-5 m ahead on the floor and at 1 m); between
+#     saccades gaze holds the point with stabilisation gain vor (1 = perfect world fixation; < 1: gaze partly carried by
+#     the head). Saccade hazard: fixation timer Gamma(4, mean fix_ms) + urgency r_urg/s x ((eye-in-head yaw / 20)^2 +
+#     (gaze - path direction up_d m ahead / 25)^2); the +-40 deg eye range is the only hard limit (physical). Target
+#     weight = relevance x exp(-|dir - path direction antic frames ahead| / kappa) x exp(-amplitude / lam) (amplitude =
+#     angle from the current gaze; GPT-6's P(i|g) ~ S_i exp(-theta_i / tau)). Fallback: 3 m along the head ("heading").
+# ehb7: head pulled to gaze, partial stabilisation, eye anticipates ~1 s. gpt7: GPT-6's recommendation (head tracks the
+# look-ahead point only, perfect world fixation). Parameters from a pose-only sim on 40 walks (build/ehb_sim.py).
+EHB = dict(ehb=True, fix_ms=450.0, r_urg=0.3, lam=4.0, kappa=20.0, antic=12, up_d=2.0, head_d=0.5, w_gaze=0.7,
+           tau_head=0.3, vor=0.7, w_obj=0.5, w_door=2.0, path_d=(1.0, 5.0), floor_release=1.5,
+           obs_lat=1.0, obs_ahead=(0.5, 6.0))
+POLICIES["ehb7"] = EHB
+POLICIES["gpt7"] = dict(EHB, fix_ms=400.0, r_urg=0.5, lam=3.0, kappa=30.0, antic=6, head_d=1.3, w_gaze=0.0, tau_head=0.2,
+                        vor=1.0, w_obj=1.0)
 # per-frame segmentation shares of the eye frame (seg_share [N, 5], float16, rows sum to 1): floor (ids floor* / room*),
 # wall (wall*), door (door*: doors, doorways, frames), furniture (FURNITURE object types), other (everything else: ceiling,
 # windows, wall art, small objects, unlabelled pixels)
@@ -720,6 +739,86 @@ class Gaze:
             self._start(t, now, frame, c, cause)
         return self._aim(t, now)
 
+    # ---- eye-head-body (ehb7 / gpt7; see POLICIES) ----
+    def _ahead_yaw(self, t, d):
+        k = min(int(np.searchsorted(self.s, self.s[t] + d)), len(self.pos) - 1); v = self.pos[k] - self.pos[t]
+        return math.degrees(math.atan2(v[0], v[1])) if np.hypot(*v) > 0.3 * d else None
+
+    def _ehb_cands(self, t, frame):
+        pol = self.pol; cands = []; cam, yaw, pitch = frame[:3]
+        d0, d1 = pol["path_d"]
+        for d in np.arange(d0, d1 + 1e-6, 0.5):
+            k = int(np.searchsorted(self.s, self.s[t] + d))
+            if k >= len(self.pos):
+                break
+            for kind, y in (("travel", 1.0), ("path", 0.0)):
+                P = np.array([self.pos[k, 0], y, self.pos[k, 1]])
+                if self._seen_ok(t, k, P, frame):
+                    cands.append((kind, P, 1.0, kind))
+        cands += [(o, P, pol["w_door"], "doorway") for o, P, _, _ in self._doorway_nav(t, frame)]
+        cands += [(o, P, pol["w_obj"] * min(1.0, math.sqrt(w) / 10.0), "object") for o, P, w, _ in self._nav_objects(t, frame, False)
+                  if not str(o).lower().startswith("door")]
+        return cands
+
+    def _ehb_pick(self, t, frame, gy, gp):
+        pol = self.pol; cam = self.cam(t); n = len(self.pos)
+        up = self._ahead_yaw(min(t + pol["antic"], n - 1), pol["up_d"])
+        up = self.hyaw[t] if up is None else up; best = []
+        for oid, P, rel, kind in self._ehb_cands(t, frame):
+            ty, tp = look_at(cam, P); A = math.degrees(math.acos(max(-1.0, min(1.0,
+                math.cos(math.radians(tp)) * math.cos(math.radians(gp)) * math.cos(math.radians(wrap_deg(ty - gy)))
+                + math.sin(math.radians(tp)) * math.sin(math.radians(gp))))))
+            if A < 0.5 or not self.ok(t, P):
+                continue
+            best.append((oid, P, rel * math.exp(-abs(wrap_deg(ty - up)) / pol["kappa"]) * math.exp(-A / pol["lam"]), kind, A))
+        if best:
+            w = np.array([c[2] for c in best]); return best[self.rng.choice(len(best), p=w / w.sum())]
+        h = math.radians(self.hyaw[t]); P = cam + 3.0 * np.array([math.sin(h), 0.0, math.cos(h)]); ty, tp = look_at(cam, P)
+        return ("heading", P, 1.0, "heading", math.hypot(wrap_deg(ty - gy), tp - gp))
+
+    def direction_ehb(self, t, frame):
+        pol = self.pol; cam = self.cam(t); dt_s = self.dt / 1000.0
+        # head: first-order follow of blend(path direction head_d ahead, gaze)
+        hd = self._ahead_yaw(t, pol["head_d"])
+        if t == 0:
+            self.hyaw[0] = hd if hd is not None else self.hyaw[0]
+        else:
+            goal = hd if hd is not None else self.hyaw[t - 1]
+            goal = goal + pol["w_gaze"] * wrap_deg(self.gy_prev - goal)
+            self.hyaw[t] = self.hyaw[t - 1] + wrap_deg(goal - self.hyaw[t - 1]) * (1.0 - math.exp(-dt_s / pol["tau_head"]))
+        if frame is None:                                                      # start: the path 3 m ahead (travel height)
+            k = min(int(np.searchsorted(self.s, self.s[t] + 3.0)), len(self.pos) - 1)
+            P = np.array([self.pos[k, 0], 1.0, self.pos[k, 1]]); y, p = look_at(cam, P)
+            self.target, self.tid, self.kind = P, "start", "travel"; self.fix_t0 = t
+            self.anchor = (y, p, y, p, self.hyaw[t]); self.fdur = self.rng.gamma(4.0, pol["fix_ms"] / 4.0)
+            self.log.append(dict(t=t, id="start", kind="travel", amp_deg=0.0, P=[round(float(x), 3) for x in P], cause="start", a_near=None))
+            self.gy_prev = y; return y, p, False
+        # gaze holds the target with stabilisation gain vor; the rest is carried by the head
+        ly, lp = look_at(cam, self.target); fy, fp, fyl, fpl, fh = self.anchor; v = pol["vor"]
+        y = fy + v * wrap_deg(ly - fyl) + (1.0 - v) * wrap_deg(self.hyaw[t] - fh); p = fp + v * (lp - fpl)
+        eih = wrap_deg(y - self.hyaw[t]); age = (t - self.fix_t0) * self.dt
+        up = self._ahead_yaw(t, pol["up_d"]); dev = abs(wrap_deg(y - up)) if up is not None else 0.0
+        fr = pol.get("floor_release"); P0 = self.target
+        lost = abs(eih) > YAW_LIM or not (PITCH_LIM[0] <= p - self.hpitch[t] <= PITCH_LIM[1])
+        passed = np.linalg.norm(P0 - cam) < 0.6 or (fr and P0[1] < 0.3 and math.hypot(P0[0] - cam[0], P0[2] - cam[2]) < fr)
+        ue, ud = (eih / 20.0) ** 2, (dev / 25.0) ** 2; cause = None
+        if lost:
+            cause = "limit"
+        elif passed:
+            cause = "passed"
+        elif age >= self.fdur:
+            cause = "timer"
+        elif self.rng.random() < 1.0 - math.exp(-dt_s * pol["r_urg"] * (ue + ud)):
+            cause = "turn" if ud >= ue else "recentre"
+        if cause is None:
+            self.gy_prev = y; return y, float(np.clip(p, self.hpitch[t] + PITCH_LIM[0], self.hpitch[t] + PITCH_LIM[1])), False
+        oid, P, _, kind, A = self._ehb_pick(t, frame, y, p)
+        y, p = look_at(cam, P); self.target, self.tid, self.kind = P, oid, kind; self.fix_t0 = t
+        self.anchor = (y, p, y, p, self.hyaw[t]); self.fdur = self.rng.gamma(4.0, pol["fix_ms"] / 4.0)
+        self.recent = (self.recent + [oid])[-3:]
+        self.log.append(dict(t=t, id=oid, kind=kind, amp_deg=round(A, 2), P=[round(float(x), 3) for x in P], cause=cause, a_near=None))
+        self.gy_prev = y; return y, float(np.clip(p, self.hpitch[t] + PITCH_LIM[0], self.hpitch[t] + PITCH_LIM[1])), True
+
     def direction_jitter(self, t, frame):
         now = t * self.dt; pol = self.pol; hold = lambda ms: max(pol["min_hold"] * self.dt, self.rng.gamma(4.0, ms / 4.0))
         if t == 0:
@@ -749,6 +848,8 @@ class Gaze:
 
     def direction(self, t, frame):
         """Gaze (yaw, pitch) for frame t, given the last rendered eye frame (None at t = 0)."""
+        if self.pol.get("ehb"):
+            return self.direction_ehb(t, frame)
         if self.pol.get("coord"):
             return self.direction_coord(t, frame)
         if self.pol.get("jitter"):
@@ -864,7 +965,7 @@ def run_walk(shot, pos, psi, goals, gf, room, pname, rng, head_yaw_deg=None, hea
                fix_ms_mean=round(float(fix_frames.mean() * DT), 1), fix_frames_median=float(np.median(fix_frames)),
                amp_deg_median=round(float(np.median([L["amp_deg"] for L in g.log[1:]] or [0])), 2),
                amp_deg_pct_10_25_50_75_90=[round(float(x), 1) for x in np.percentile([L["amp_deg"] for L in g.log[1:]] or [0], [10, 25, 50, 75, 90])],
-               causes={k: sum(L.get("cause") == k for L in g.log) for k in ("timer", "limit")},
+               causes={k: sum(L.get("cause") == k for L in g.log) for k in sorted({str(L.get("cause")) for L in g.log})},
                amp_by_cause={k: round(float(np.median([L["amp_deg"] for L in g.log[1:] if L.get("cause") == k] or [np.nan])), 1) for k in ("timer", "limit")},
                a_near_median=round(float(np.nanmedian([np.nan if L.get("a_near") is None else L["a_near"] for L in g.log[1:]] or [np.nan])), 1),
                kinds={k: sum(L["kind"] == k for L in g.log) for k in {L["kind"] for L in g.log}},
