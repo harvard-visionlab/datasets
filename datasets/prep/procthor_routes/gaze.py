@@ -191,7 +191,7 @@ for _n, (_m, _lo, _hi) in {"3": (3.0, 1.0, 5.0), "7": (7.0, 2.0, 10.0), "12": (1
 # eye-head-body policies (2026-12-11, George via tjepa-redux: naturalistic eye -> head -> body coordination, human walking
 # saccade sizes (Bahill et al. 1975) emerging from the rules, no caps). Same 7c walks (positions, pacing); the HEAD is no
 # longer goalwalks' heading (which turns 8.6 deg/frame on ~60 % of frames) but is simulated:
-#   head: first-order follow (tau_head s) of blend(direction of the path head_d m ahead, the gaze head_lat frames ago; w_gaze) -> big
+#   head: first-order follow (tau_head s) of blend(direction of the path head_d m ahead, the gaze head_lat frames ago; w_gaze; pitch: head_pitch_gain x gaze pitch) -> big
 #     reorientations ride on the head, the head follows where the eye went, and leads the body (= travel direction).
 #   eye: fixates world points (visible objects, doorways, path points 1-5 m ahead on the floor and at 1 m, sparse visible
 #     surface points with relevance w_scene); a timer / urgency saccade with nothing eligible keeps fixating; between
@@ -203,11 +203,11 @@ for _n, (_m, _lo, _hi) in {"3": (3.0, 1.0, 5.0), "7": (7.0, 2.0, 10.0), "12": (1
 # ehb7: head pulled to gaze, partial stabilisation, eye anticipates ~1 s. gpt7: GPT-6's recommendation (head tracks the
 # look-ahead point only, perfect world fixation). Parameters from a pose-only sim on 40 walks (build/ehb_sim.py).
 EHB = dict(ehb=True, fix_ms=450.0, r_urg=0.3, lam=4.0, kappa=20.0, antic=12, up_d=2.0, head_d=0.5, w_gaze=0.7,
-           tau_head=0.3, head_lat=2, vor=0.7, w_scene=0.3, w_obj=0.5, w_door=2.0, path_d=(1.0, 5.0), floor_release=1.5,
+           tau_head=0.3, head_lat=2, head_pitch_gain=0.5, vor=0.7, w_scene=0.1, w_obj=0.5, w_door=2.0, path_d=(1.0, 5.0), floor_release=1.5,
            obs_lat=1.0, obs_ahead=(0.5, 6.0))
 POLICIES["ehb7"] = EHB
 POLICIES["gpt7"] = dict(EHB, fix_ms=400.0, r_urg=0.5, lam=3.0, kappa=30.0, antic=6, head_d=1.3, w_gaze=0.0, tau_head=0.2,
-                        vor=1.0, w_obj=1.0, w_scene=0.0, head_lat=0)
+                        vor=1.0, w_obj=1.0, w_scene=0.0, head_lat=0, head_pitch_gain=0.0)
 # per-frame segmentation shares of the eye frame (seg_share [N, 5], float16, rows sum to 1): floor (ids floor* / room*),
 # wall (wall*), door (door*: doors, doorways, frames), furniture (FURNITURE object types), other (everything else: ceiling,
 # windows, wall art, small objects, unlabelled pixels)
@@ -791,16 +791,18 @@ class Gaze:
             self.hyaw[0] = hd if hd is not None else self.hyaw[0]
         else:
             goal = hd if hd is not None else self.hyaw[t - 1]
-            gl = self.gy_hist[max(0, len(self.gy_hist) - 1 - pol.get("head_lat", 0))]
-            goal = goal + pol["w_gaze"] * wrap_deg(gl - goal)
-            self.hyaw[t] = self.hyaw[t - 1] + wrap_deg(goal - self.hyaw[t - 1]) * (1.0 - math.exp(-dt_s / pol["tau_head"]))
+            li = max(0, len(self.gy_hist) - 1 - pol.get("head_lat", 0)); gl = self.gy_hist[li]
+            goal = goal + pol["w_gaze"] * wrap_deg(gl - goal); kh = 1.0 - math.exp(-dt_s / pol["tau_head"])
+            self.hyaw[t] = self.hyaw[t - 1] + wrap_deg(goal - self.hyaw[t - 1]) * kh
+            if pol.get("head_pitch_gain"):                                     # head pitch follows part of the gaze pitch
+                self.hpitch[t] = self.hpitch[t - 1] + (pol["head_pitch_gain"] * self.gp_hist[li] - self.hpitch[t - 1]) * kh
         if frame is None:                                                      # start: the path 3 m ahead (travel height)
             k = min(int(np.searchsorted(self.s, self.s[t] + 3.0)), len(self.pos) - 1)
             P = np.array([self.pos[k, 0], 1.0, self.pos[k, 1]]); y, p = look_at(cam, P)
             self.target, self.tid, self.kind = P, "start", "travel"; self.fix_t0 = t
             self.anchor = (y, p, y, p, self.hyaw[t]); self.fdur = self.rng.gamma(4.0, pol["fix_ms"] / 4.0)
             self.log.append(dict(t=t, id="start", kind="travel", amp_deg=0.0, P=[round(float(x), 3) for x in P], cause="start", a_near=None))
-            self.gy_prev = y; self.gy_hist = [y]; return y, p, False
+            self.gy_prev = y; self.gy_hist = [y]; self.gp_hist = [p]; return y, p, False
         # gaze holds the target with stabilisation gain vor; the rest is carried by the head
         ly, lp = look_at(cam, self.target); fy, fp, fyl, fpl, fh = self.anchor; v = pol["vor"]
         y = fy + v * wrap_deg(ly - fyl) + (1.0 - v) * wrap_deg(self.hyaw[t] - fh); p = fp + v * (lp - fpl)
@@ -862,7 +864,7 @@ class Gaze:
         if self.pol.get("ehb"):
             out = self.direction_ehb(t, frame)
             if t:
-                self.gy_hist.append(out[0])
+                self.gy_hist.append(out[0]); self.gp_hist.append(out[1])
             return out
         if self.pol.get("coord"):
             return self.direction_coord(t, frame)
