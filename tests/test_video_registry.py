@@ -313,6 +313,23 @@ def test_procthor_goalwalks_gaze_jit7_config():
     assert fx["url"].endswith(f"{cfg.name}/index/fixations.parquet") and fx["bytes"] > 0 and len(fx["sha256"]) == 64
 
 
+def test_procthor_goalwalks_gaze_coord7_config():
+    """Pairs walk for walk with goalwalks-gaze-objects: same layout, time base, head and body stats."""
+    cfg = get_config("procthor-goalwalks-gaze-coord7"); go = get_config("procthor-goalwalks-gaze-objects")
+    assert cfg.is_video and set(cfg.splits) == set(go.splits) and not cfg.subsets and set(cfg.stores) == set(go.stores)
+    m = cfg.metadata
+    for k in ("num_records", "num_train", "num_val", "num_test", "num_frames", "window", "fps_convention", "frame_ms",
+              "capture_hz", "default_split_version", "eye_in_head_limits_deg", "base_dataset", "poses"):
+        assert m[k] == go.metadata[k]
+    s = m["stats"]
+    assert set(s) == set(go.metadata["stats"]) and tuple(s["egomotion"]["mean"]) == tuple(s["egomotion_4dof"]["mean"][:3])
+    assert s["egomotion_head_4dof"] == go.metadata["stats"]["egomotion_head_4dof"]
+    assert s["egomotion_body"] == go.metadata["stats"]["egomotion_body"]
+    assert m["gaze_policy"] == "coord_a7" and m["paired_dataset"] == go.name
+    fx = m["files"]["fixations"]
+    assert fx["url"].endswith(f"{cfg.name}/index/fixations.parquet") and fx["bytes"] > 0 and len(fx["sha256"]) == 64
+
+
 def test_procthor_goalwalks2_gaze_nav_config():
     """Pairs walk for walk with goalwalks2-gaze-objects: same layout, head and body stats; nav_rf extras listed."""
     cfg = get_config("procthor-goalwalks2-gaze-nav"); g2 = get_config("procthor-goalwalks2-gaze-objects")

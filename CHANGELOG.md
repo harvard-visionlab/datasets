@@ -2,6 +2,22 @@
 
 All notable changes to this project are documented here.
 
+## [0.34.0] - 2026-12-10
+
+### Added
+- procthor-goalwalks-gaze-coord7: the 23,968 procthor-goalwalks-objects walks seen through an eye with the
+  coordinated policy `coord_a7`, in which gaze leads the body. Timed fixations (mean 300 ms) go to objects in a 7°
+  amplitude window within 25° of the travel direction or the path ahead, or else to the path ahead. Turn, recentre
+  and limit saccades go to path points 0.8–3 m ahead. Record schema, time base, limits and fixation table as
+  procthor-goalwalks-gaze-objects, pairing walk for walk by `clip_id`; head and body stats are identical.
+  - Saccades: median 18.1° overall, 7.2° for timed saccades, 25.1° for turn-related ones (60 % of all saccades);
+    321 fixations per walk, mean 276 ms; 0 frames over the limits.
+  - The eye leads the head: eye-in-head yaw against later head yaw velocity peaks at r 0.74, +354 ms.
+  - Every store verified (arrays equal the render; positions and head headings equal goalwalks; PSNR 42.1 dB
+    mean).
+  - Card `cards/procthor-goalwalks-gaze-coord7.md`; prep `gaze.py render --policies coord_a7`,
+    `goalwalks2_gaze_build.py --variant goalwalks-coord7`. Private S3, lab_storage master, shared netscratch.
+
 ## [0.33.0] - 2026-12-09
 
 ### Added
