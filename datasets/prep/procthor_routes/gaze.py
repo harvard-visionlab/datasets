@@ -205,6 +205,9 @@ for _n, (_m, _lo, _hi) in {"3": (3.0, 1.0, 5.0), "7": (7.0, 2.0, 10.0), "12": (1
 EHB = dict(ehb=True, fix_ms=450.0, r_urg=0.3, lam=4.0, kappa=20.0, antic=12, up_d=2.0, head_d=0.5, w_gaze=0.7,
            tau_head=0.3, head_lat=2, head_pitch_gain=0.5, vor=0.7, w_scene=0.1, w_obj=0.5, w_door=2.0, path_d=(1.0, 5.0), floor_release=1.5,
            obs_lat=1.0, obs_ahead=(0.5, 6.0))
+# round 4 (George, 2026-12-11: too much floor staring): route targets at eye level 1.5-8 m ahead, floor points rare and
+# far (w_floor x (d / floor_d)^2), surface filler without floor. Gaze pitch is an outcome, not a cap.
+EHB.update(path_d=(1.5, 8.0), route_h=1.3, w_floor=0.1, floor_d=6.0, scene_no_floor=True)
 POLICIES["ehb7"] = EHB
 POLICIES["gpt7"] = dict(EHB, fix_ms=400.0, r_urg=0.5, lam=3.0, kappa=30.0, antic=6, head_d=1.3, w_gaze=0.0, tau_head=0.2,
                         vor=1.0, w_obj=1.0, w_scene=0.0, head_lat=0, head_pitch_gain=0.0)
@@ -747,15 +750,18 @@ class Gaze:
 
     def _ehb_cands(self, t, frame):
         pol = self.pol; cands = []; cam, yaw, pitch = frame[:3]
-        d0, d1 = pol["path_d"]
+        d0, d1 = pol["path_d"]; fd = pol.get("floor_d")
         for d in np.arange(d0, d1 + 1e-6, 0.5):
             k = int(np.searchsorted(self.s, self.s[t] + d))
             if k >= len(self.pos):
                 break
-            for kind, y in (("travel", 1.0), ("path", 0.0)):
+            # route points at eye level (travel, height route_h); floor points (path) weighted w_floor x (d / floor_d)^2,
+            # so floor fixations are rare and mostly far ahead (flat indoor floors: no foothold search)
+            for kind, y, w in (("travel", pol.get("route_h", 1.0), 1.0),
+                               ("path", 0.0, 1.0 if fd is None else pol["w_floor"] * min(1.0, (d / fd) ** 2))):
                 P = np.array([self.pos[k, 0], y, self.pos[k, 1]])
-                if self._seen_ok(t, k, P, frame):
-                    cands.append((kind, P, 1.0, kind))
+                if w > 0 and self._seen_ok(t, k, P, frame):
+                    cands.append((kind, P, w, kind))
         cands += [(o, P, pol["w_door"], "doorway") for o, P, _, _ in self._doorway_nav(t, frame)]
         cands += [(o, P, pol["w_obj"] * min(1.0, math.sqrt(w) / 10.0), "object") for o, P, w, _ in self._nav_objects(t, frame, False)
                   if not str(o).lower().startswith("door")]
@@ -763,7 +769,7 @@ class Gaze:
             seg, dep = frame[4], frame[5]; ii = self.rng.integers(0, thor.H, 64); jj = self.rng.integers(0, thor.W, 64)
             for i, j in zip(ii, jj):
                 name = str(self.c2id.get(tuple(int(v) for v in seg[i, j, :3]), "")).lower()
-                if not name.startswith("ceiling"):
+                if not name.startswith(("ceiling",) + (("floor", "room") if pol.get("scene_no_floor") else ())):
                     cands.append(("scene", backproject(cam, yaw, pitch, i, j, float(dep[i, j])), pol["w_scene"], "scene"))
         return cands
 
