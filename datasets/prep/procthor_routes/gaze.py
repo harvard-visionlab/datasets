@@ -209,8 +209,11 @@ EHB = dict(ehb=True, fix_ms=450.0, r_urg=0.3, lam=4.0, kappa=20.0, antic=12, up_
 # far (w_floor x (d / floor_d)^2), surface filler without floor. Gaze pitch is an outcome, not a cap.
 EHB.update(path_d=(1.5, 8.0), route_h=1.3, w_floor=0.1, floor_d=6.0, scene_no_floor=True)
 POLICIES["ehb7"] = EHB
+# round 5: ehb7's surface points are drawn from the current view, so a downward gaze keeps finding low points (35% of
+# frames > 15 deg down in round 4). Surface and object candidates get an eye-level prior exp(-|elevation - el0| / el_tau).
+EHB.update(el_kinds=("scene", "object"), el0=5.0, el_tau=8.0)
 POLICIES["gpt7"] = dict(EHB, fix_ms=400.0, r_urg=0.5, lam=3.0, kappa=30.0, antic=6, head_d=1.3, w_gaze=0.0, tau_head=0.2,
-                        vor=1.0, w_obj=1.0, w_scene=0.0, head_lat=0, head_pitch_gain=0.0)
+                        vor=1.0, w_obj=1.0, w_scene=0.0, head_lat=0, head_pitch_gain=0.0, el_kinds=())
 # per-frame segmentation shares of the eye frame (seg_share [N, 5], float16, rows sum to 1): floor (ids floor* / room*),
 # wall (wall*), door (door*: doors, doorways, frames), furniture (FURNITURE object types), other (everything else: ceiling,
 # windows, wall art, small objects, unlabelled pixels)
@@ -783,6 +786,8 @@ class Gaze:
                 + math.sin(math.radians(tp)) * math.sin(math.radians(gp))))))
             if A < 0.5 or not self.ok(t, P):
                 continue
+            if kind in pol.get("el_kinds", ()):                                # eye-level prior: elevation near el0 deg down
+                rel *= math.exp(-abs(tp - pol["el0"]) / pol["el_tau"])
             best.append((oid, P, rel * math.exp(-abs(wrap_deg(ty - up)) / pol["kappa"]) * math.exp(-A / pol["lam"]), kind, A))
         if best:
             w = np.array([c[2] for c in best]); return best[self.rng.choice(len(best), p=w / w.sum())]
