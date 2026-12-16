@@ -245,6 +245,11 @@ HW8_EYE.update(onset=True, onset_dps=30.0, onset_min=5.0, onset_look=15)
 # round 4c (tjepa-redux): large turns as a staircase: while the head is still turning, once it has caught up with the gaze
 # (eye-in-head within stair_eih deg of centre, or behind it) the eye saccades again towards the movement's end point
 HW8_EYE.update(stair=True, stair_eih=5.0)
+# round 4d: 4c made 5.4 / 4.7 saccades/s, a third < 5 deg: the amplitude prior exp(-A / lam) pulled onset saccades back
+# near the gaze, so the head caught up at once and the staircase re-fired. Onset / staircase saccades are chosen by
+# closeness to the aim only (no amplitude prior); staircase steps are the saturating e0 step towards the end point and
+# need >= stair_ms of fixation
+HW8_EYE.update(stair_ms=250.0)
 POLICIES["hw8r"] = dict(HW8_EYE, hw8="replay", novel=True)
 POLICIES["hw8s"] = dict(HW8_EYE, hw8="sm", novel=True)
 # round 3 (George 2026-12-15): novel=True: the route is hw8.novel_route (novelty-biased goals on the plan's reachable grid,
@@ -816,7 +821,7 @@ class Gaze:
                     cands.append(("scene", backproject(cam, yaw, pitch, i, j, float(dep[i, j])), pol["w_scene"], "scene"))
         return cands
 
-    def _ehb_pick(self, t, frame, gy, gp, goal=None):
+    def _ehb_pick(self, t, frame, gy, gp, goal=None, step=False):
         pol = self.pol; cam = self.cam(t); n = len(self.pos)
         hg = pol.get("head_given"); still = self._still(t)
         up = self._fut(t) if hg else self._ahead_yaw(min(t + pol["antic"], n - 1), pol["up_d"])
@@ -825,7 +830,8 @@ class Gaze:
             lim = 0.8 * pol["yaw_lim"]; up = self.hyaw[t] + float(np.clip(wrap_deg(up - self.hyaw[t]), -lim, lim))
             E = wrap_deg(up - gy); aim = gy + math.copysign(pol["e0"] * (1.0 - math.exp(-abs(E) / pol["e0"])), E)
             if goal is not None:                                               # head-movement onset: aim at its end point
-                up = aim = goal
+                E = wrap_deg(goal - gy); up = goal
+                aim = gy + math.copysign(pol["e0"] * (1.0 - math.exp(-abs(E) / pol["e0"])), E) if step else goal
         for oid, P, rel, kind in self._ehb_cands(t, frame):
             ty, tp = look_at(cam, P)
             if still:
@@ -838,12 +844,12 @@ class Gaze:
             if kind in pol.get("el_kinds", ()):                                # eye-level prior: elevation near el0 deg down
                 rel *= math.exp(-abs(tp - el0) / pol["el_tau"])
             d = abs(wrap_deg(ty - aim)) / pol["aim_tau"] if hg else abs(wrap_deg(ty - up)) / pol["kappa"]
-            best.append((oid, P, rel * math.exp(-d) * math.exp(-A / pol["lam"]), kind, A))
+            best.append((oid, P, rel * math.exp(-d) * (1.0 if goal is not None else math.exp(-A / pol["lam"])), kind, A))
         if best:
             w = np.array([c[2] for c in best]); return best[self.rng.choice(len(best), p=w / w.sum())]
         h = math.radians(up if hg else self.hyaw[t]); q = math.radians(self.hpitch[t]) if hg else 0.0
         P = cam + 3.0 * np.array([math.sin(h) * math.cos(q), -math.sin(q), math.cos(h) * math.cos(q)]); ty, tp = look_at(cam, P)
-        A = math.hypot(wrap_deg(ty - gy), tp - gp); e0 = pol.get("e0") if goal is None else None
+        A = math.hypot(wrap_deg(ty - gy), tp - gp); e0 = pol.get("e0") if goal is None or step else None
         if e0 and A > 0.5:                                                     # cover part of the error: e0 (1 - exp(-E / e0))
             am = e0 * (1.0 - math.exp(-A / e0)); f = am / A; ty, tp = gy + f * wrap_deg(ty - gy), gp + f * (tp - gp); h, q = math.radians(ty), math.radians(tp)
             P = cam + 3.0 * np.array([math.sin(h) * math.cos(q), -math.sin(q), math.cos(h) * math.cos(q)]); A = am
@@ -874,7 +880,7 @@ class Gaze:
             self.target, self.tid, self.kind = P, "start", "travel"; self.fix_t0 = t
             self.anchor = (y, p, y, p, self.hyaw[t]); self.fdur = self.rng.gamma(4.0, pol["fix_ms"] / 4.0)
             self.log.append(dict(t=t, id="start", kind="travel", amp_deg=0.0, P=[round(float(x), 3) for x in P], cause="start", a_near=None))
-            self.gy_prev = y; self.gy_hist = [y]; self.gp_hist = [p]; self.turn_dir, self.onset_pending, self.onset_goal = 0, False, None
+            self.gy_prev = y; self.gy_hist = [y]; self.gp_hist = [p]; self.turn_dir, self.onset_pending, self.onset_goal, self.onset_step = 0, False, None, False
             return y, p, False
         # gaze holds the target with stabilisation gain vor; the rest is carried by the head
         ly, lp = look_at(cam, self.target); fy, fp, fyl, fpl, fh = self.anchor; v = pol["vor"]
@@ -891,13 +897,13 @@ class Gaze:
             hy, n = self.hyaw, len(self.hyaw); hv = wrap_deg(hy[t] - hy[t - 1]) / dt_s
             sd = int(np.sign(hv)) if abs(hv) >= pol["onset_dps"] else 0
             catch = (pol.get("stair") and sd and sd == self.turn_dir and not self.onset_pending
-                     and wrap_deg(y - hy[t]) * sd <= pol["stair_eih"])
+                     and wrap_deg(y - hy[t]) * sd <= pol["stair_eih"] and age >= pol.get("stair_ms", 0.0))
             if sd and (sd != self.turn_dir or catch):                          # where this head movement ends
                 k = t
                 while k + 1 < n and k - t < pol["onset_look"] and wrap_deg(hy[k + 1] - hy[k]) * sd / dt_s >= 0.5 * pol["onset_dps"]:
                     k += 1
                 lim = 0.8 * pol["yaw_lim"]; self.onset_goal = hy[t] + float(np.clip(wrap_deg(hy[k] - hy[t]), -lim, lim))
-                self.onset_pending = True
+                self.onset_pending = True; self.onset_step = bool(catch)
             self.turn_dir = sd
             if self.onset_pending and (not sd or wrap_deg(self.onset_goal - y) * sd < pol["onset_min"]):
                 self.onset_pending = False                                     # head stopped, or gaze already there
@@ -913,7 +919,8 @@ class Gaze:
             cause = "turn" if ud >= ue else "recentre"
         if cause is None:
             self.gy_prev = y; return y, float(np.clip(p, self.hpitch[t] + PITCH_LIM[0], self.hpitch[t] + PITCH_LIM[1])), False
-        oid, P, _, kind, A = self._ehb_pick(t, frame, y, p, goal=self.onset_goal if cause == "onset" else None)
+        oid, P, _, kind, A = self._ehb_pick(t, frame, y, p, goal=self.onset_goal if cause == "onset" else None,
+                                            step=cause == "onset" and self.onset_step)
         if pol.get("onset"):
             self.onset_pending = False
         if kind == "heading" and cause not in ("limit", "passed", "onset"):   # nothing eligible: keep fixating
