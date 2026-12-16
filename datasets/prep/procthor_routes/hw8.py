@@ -216,7 +216,7 @@ def inertia(y, wn, zeta=1.0, sub=4):
 SM = dict(acc=0.8, dec=0.9, p_door=0.25, door_pause=0.5, spont_per_m=0.02, turn_slow=0.5, rate_move=26.0, rate_pause=30.0,
           amp_p50=20.0, amp_sig=0.6, hold_move=0.7, hold_pause=1.4, sway=3.0, sway_hz=0.9, onset_s=0.8,
           max_move=80.0, max_pause=120.0, pitch_gain=0.5, pitch_sd=8.0, p_sweep=0.7, sweep_amp=(40.0, 90.0), sweep_dps=(35.0, 60.0),
-          onset_dps=90.0)
+          onset_dps=90.0, dur0=0.25, dur_k=120.0, p_return=0.7, back_max=0.3, cv_sd=0.0, cv_tau=2.0)
 
 
 def sm_speed(route, stops, doors, N, lib, rng, p=SM):
@@ -226,7 +226,7 @@ def sm_speed(route, stops, doors, N, lib, rng, p=SM):
     while x < L:
         st.append((x, "spont")); x += rng.exponential(1.0 / p["spont_per_m"])
     st = sorted((a, k) for a, k in st if 0.3 < a < L - 0.1)
-    s = np.zeros(N); v = 0.0; pos = 0.0; t = 0; vc = float(rng.choice(lib["cruise"])); pause_left = 0; paused = np.zeros(N, bool)
+    s = np.zeros(N); v = 0.0; pos = 0.0; t = 0; cvx = 0.0; vc = float(rng.choice(lib["cruise"])); pause_left = 0; paused = np.zeros(N, bool)
     while t < N:
         if pause_left > 0:
             s[t] = pos; paused[t] = True; pause_left -= 1; t += 1
@@ -235,7 +235,9 @@ def sm_speed(route, stops, doors, N, lib, rng, p=SM):
             continue
         nxt = next(((a, k) for a, k in st if a > pos + 1e-6), (L, "end"))
         th = abs(float(wrap(route.tangent(pos + 1.0) - route.tangent(pos))))
-        vt = min(vc * (1.0 - p["turn_slow"] * min(1.0, th / 90.0)), math.sqrt(2 * p["dec"] * max(nxt[0] - pos, 0.0)))
+        if p["cv_sd"] > 0:                                                     # within-bout cruise variation (OU, log speed)
+            cvx = cvx * math.exp(-DT / p["cv_tau"]) + p["cv_sd"] * math.sqrt(1 - math.exp(-2 * DT / p["cv_tau"])) * rng.standard_normal()
+        vt = min(vc * math.exp(cvx) * (1.0 - p["turn_slow"] * min(1.0, th / 90.0)), math.sqrt(2 * p["dec"] * max(nxt[0] - pos, 0.0)))
         v = min(v + p["acc"] * DT, vt) if vt > v else max(vt, v - 2 * p["dec"] * DT)
         if nxt[0] - pos <= max(v * DT, 0.02) or v < 0.05 and nxt[0] - pos < 0.1:   # arrived
             pos = nxt[0]; v = 0.0; s[t] = pos
@@ -284,13 +286,13 @@ def sm_head(route, s, paused, targets, lib, rng, p=SM, events=()):
         else:
             goal = float(np.clip(cur + rng.choice([-1, 1]) * rng.lognormal(math.log(p["amp_p50"]), p["amp_sig"]), -lim, lim))
             pgoal = float(rng.normal(0.0, p["pitch_sd"]))
-        A = abs(goal - cur); dur = max(2, int(round((0.25 + A / 120.0) / DT)))
+        A = abs(goal - cur); dur = max(2, int(round((p["dur0"] + A / p["dur_k"]) / DT)))
         r = mj((np.arange(dur) + 1) / dur); seg = cur + (goal - cur) * r; L = min(dur, N - t); off[t:t + L] = seg[:L]
         poff[t:t + L] = (pcur + (pgoal - pcur) * r)[:L]; t += L
         hold = max(1, int(round(rng.gamma(2.0, (p["hold_pause"] if t < N and paused[min(t, N - 1)] else p["hold_move"]) / 2.0) / DT)))
         L = min(hold, N - t); off[t:t + L] = goal; poff[t:t + L] = pgoal; t += L
-        if t < N and rng.random() < 0.7:                                       # return towards travel
-            back = goal * rng.uniform(0.0, 0.3); dur = max(2, int(round((0.25 + abs(goal - back) / 120.0) / DT)))
+        if t < N and rng.random() < p["p_return"]:                             # return towards travel
+            back = goal * rng.uniform(0.0, p["back_max"]); dur = max(2, int(round((p["dur0"] + abs(goal - back) / p["dur_k"]) / DT)))
             r = mj((np.arange(dur) + 1) / dur); L = min(dur, N - t); off[t:t + L] = (goal + (back - goal) * r)[:L]
             poff[t:t + L] = (pgoal * (1 - r))[:L]; t += L; cur = back; pcur = 0.0
         else:
@@ -354,7 +356,7 @@ def motion(variant, plan_pos, goal_frames, N, lib, rng, plan_rooms=None, objects
         paused = np.r_[True, np.diff(s) < STILL * DT]
     else:
         doors = R.s_of(R.s_plan[1:][np.diff(plan_rooms) != 0]) if plan_rooms is not None else np.zeros(0)
-        s, paused = sm_speed(R, stops, doors, N, lib, rng); pos = R.at(s); ref = travel_ref(pos); src = np.full(N, -1)
+        s, paused = sm_speed(R, stops, doors, N, lib, rng, p=dict(SM, **(sm or {}))); pos = R.at(s); ref = travel_ref(pos); src = np.full(N, -1)
         sp_ = np.interp(s, R._map[1], R._map[0])                                # back to plan arc length
         rooms = None if plan_rooms is None else np.asarray(plan_rooms)[np.clip(np.searchsorted(R.s_plan, sp_), 0, len(R.s_plan) - 1)]
 
