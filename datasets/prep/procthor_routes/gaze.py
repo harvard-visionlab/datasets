@@ -250,6 +250,8 @@ HW8_EYE.update(stair=True, stair_eih=5.0)
 # closeness to the aim only (no amplitude prior); staircase steps are the saturating e0 step towards the end point and
 # need >= stair_ms of fixation
 HW8_EYE.update(stair_ms=250.0)
+# round 4e: 4d's onset saccades had no amplitude prior at all (13 % > 30 deg, camera rotation p99 41 deg): the prior
+# applies to the amplitude beyond the intended step, exp(-max(0, A - |aim - gaze|) / lam) (pitch changes, overshoot)
 POLICIES["hw8r"] = dict(HW8_EYE, hw8="replay", novel=True)
 POLICIES["hw8s"] = dict(HW8_EYE, hw8="sm", novel=True)
 # round 3 (George 2026-12-15): novel=True: the route is hw8.novel_route (novelty-biased goals on the plan's reachable grid,
@@ -844,7 +846,8 @@ class Gaze:
             if kind in pol.get("el_kinds", ()):                                # eye-level prior: elevation near el0 deg down
                 rel *= math.exp(-abs(tp - el0) / pol["el_tau"])
             d = abs(wrap_deg(ty - aim)) / pol["aim_tau"] if hg else abs(wrap_deg(ty - up)) / pol["kappa"]
-            best.append((oid, P, rel * math.exp(-d) * (1.0 if goal is not None else math.exp(-A / pol["lam"])), kind, A))
+            Ax = A if goal is None else max(0.0, A - abs(wrap_deg(aim - gy)))   # onset: only the excess over the step
+            best.append((oid, P, rel * math.exp(-d) * math.exp(-Ax / pol["lam"]), kind, A))
         if best:
             w = np.array([c[2] for c in best]); return best[self.rng.choice(len(best), p=w / w.sum())]
         h = math.radians(up if hg else self.hyaw[t]); q = math.radians(self.hpitch[t]) if hg else 0.0
