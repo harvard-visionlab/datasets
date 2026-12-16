@@ -255,8 +255,15 @@ HW8_EYE.update(stair_ms=250.0)
 # round 4f (4e: rotation p99 38 deg): the onset saccade is a saturating e0 step towards the end point too (onset_step);
 # the staircase covers the rest
 HW8_EYE.update(onset_step=True)
+# round 5 (George 2026-12-16: head jumps back and forth; people's heads have more inertia): head yaw / pitch pass through
+# hw8.inertia, a critically damped second-order follower, wn 8 rad/s (~0.25 s lag): pose-only sweep, 24 walks, head
+# reversals/min hw8r 20.4 -> 13.2 (people 12.9), acceleration p99 2050 / 3740 -> 785 / 854 deg/s^2 (people 1560, incl.
+# gait bob and tracker noise)
+HW8_EYE.update(head_wn=8.0)
 POLICIES["hw8r"] = dict(HW8_EYE, hw8="replay", novel=True)
 POLICIES["hw8s"] = dict(HW8_EYE, hw8="sm", novel=True)
+POLICIES["hw8ra"] = dict(POLICIES["hw8r"], onset_step=False)                  # option A (4d onset jump), pending George
+POLICIES["hw8sa"] = dict(POLICIES["hw8s"], onset_step=False)
 # round 3 (George 2026-12-15): novel=True: the route is hw8.novel_route (novelty-biased goals on the plan's reachable grid,
 # from the plan's start point) instead of the goalwalks route; walking speed x hw8.SPEED (1.5)
 SEG_CLASSES = ("floor", "wall", "door", "furniture", "other")
@@ -1226,7 +1233,8 @@ def run_hw8(c, cam_id, house, plan_pos, plan_gf, split, hi, seed, pname, L, N=No
         plan_pos, plan_gf = hw8.novel_route(reach, rooms_of(reach, house), plan_pos[0], walk_rng(split, hi, seed, pname + ":route"))
     objs = np.array([[o["position"]["x"], o["position"]["z"], o["position"]["y"]] for o in house.get("objects", [])], float).reshape(-1, 3)
     m = hw8.motion(POLICIES[pname]["hw8"], plan_pos, plan_gf, N, L, walk_rng(split, hi, seed, pname + ":motion"),
-                   rooms_of(plan_pos, house), objs, rooms_of(objs[:, :2], house) if len(objs) else None)
+                   rooms_of(plan_pos, house), objs, rooms_of(objs[:, :2], house) if len(objs) else None,
+                   head_wn=POLICIES[pname].get("head_wn"))
     pos = m["pos_u"]; room = rooms_of(pos, house); goals = plan_pos[plan_gf] if len(plan_gf) else np.zeros((0, 2))
     shot = shooter(c, cam_id, pos)
     arrays, rec = run_walk(shot, pos, np.radians(m["travel_deg"]), goals, m["goal_frames"], room, pname,
