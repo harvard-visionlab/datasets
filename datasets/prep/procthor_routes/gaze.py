@@ -260,8 +260,13 @@ HW8_EYE.update(onset_step=True)
 # reversals/min hw8r 20.4 -> 13.2 (people 12.9), acceleration p99 2050 / 3740 -> 785 / 854 deg/s^2 (people 1560, incl.
 # gait bob and tracker noise)
 HW8_EYE.update(head_wn=8.0)
-POLICIES["hw8r"] = dict(HW8_EYE, hw8="replay", novel=True)
-POLICIES["hw8s"] = dict(HW8_EYE, hw8="sm", novel=True)
+# round 5b (tjepa-redux: the whole-head follower made the head camera too predictable, .70-.80): smooth only the
+# kink sources: the route pull target (hw8r) / travel base (hw8s), part_wn 3 rad/s; hw8r keeps a light whole-head
+# inertia (wn 20); hw8s head moves 1.8x as frequent. Pose-only (24 walks; people: reversals 12.9/min, acc p99 1560,
+# head moves 59/min): hw8r 13.5 / 1200 / 55, hw8s 9.6 / 670 / 49
+HW8_EYE.update(head_wn=None, part_wn=3.0)
+POLICIES["hw8r"] = dict(HW8_EYE, hw8="replay", novel=True, head_wn=20.0)
+POLICIES["hw8s"] = dict(HW8_EYE, hw8="sm", novel=True, sm=dict(rate_move=26.0 * 1.8, rate_pause=30.0 * 1.8))
 POLICIES["hw8ra"] = dict(POLICIES["hw8r"], onset_step=False, rng_name="hw8r")  # option A (4d onset jump), pending George;
 POLICIES["hw8sa"] = dict(POLICIES["hw8s"], onset_step=False, rng_name="hw8s")  # same walks / heads / draws as B
 # round 3 (George 2026-12-15): novel=True: the route is hw8.novel_route (novelty-biased goals on the plan's reachable grid,
@@ -1234,7 +1239,7 @@ def run_hw8(c, cam_id, house, plan_pos, plan_gf, split, hi, seed, pname, L, N=No
     objs = np.array([[o["position"]["x"], o["position"]["z"], o["position"]["y"]] for o in house.get("objects", [])], float).reshape(-1, 3)
     m = hw8.motion(POLICIES[pname]["hw8"], plan_pos, plan_gf, N, L, walk_rng(split, hi, seed, POLICIES[pname].get("rng_name", pname) + ":motion"),
                    rooms_of(plan_pos, house), objs, rooms_of(objs[:, :2], house) if len(objs) else None,
-                   head_wn=POLICIES[pname].get("head_wn"))
+                   head_wn=POLICIES[pname].get("head_wn"), part_wn=POLICIES[pname].get("part_wn"), sm=POLICIES[pname].get("sm"))
     pos = m["pos_u"]; room = rooms_of(pos, house); goals = plan_pos[plan_gf] if len(plan_gf) else np.zeros((0, 2))
     shot = shooter(c, cam_id, pos)
     arrays, rec = run_walk(shot, pos, np.radians(m["travel_deg"]), goals, m["goal_frames"], room, pname,
