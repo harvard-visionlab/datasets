@@ -236,8 +236,10 @@ HW8_EYE.update(yaw_lim=35.0, r_urg=0.15)
 # the head in steps. Aim = gaze + e0 (1 - exp(-E / e0)) towards the future head (E = remaining yaw error; small errors
 # almost fully, large ones in several steps while the head turns); targets weighted exp(-|yaw - aim| / aim_tau) x
 # exp(-A / lam) (no window); with none, the eye goes to the aim point. No amplitude cap (George 2026-12-11: rules, not caps)
-POLICIES["hw8r"] = dict(HW8_EYE, hw8="replay")
-POLICIES["hw8s"] = dict(HW8_EYE, hw8="sm")
+POLICIES["hw8r"] = dict(HW8_EYE, hw8="replay", novel=True)
+POLICIES["hw8s"] = dict(HW8_EYE, hw8="sm", novel=True)
+# round 3 (George 2026-12-15): novel=True: the route is hw8.novel_route (novelty-biased goals on the plan's reachable grid,
+# from the plan's start point) instead of the goalwalks route; walking speed x hw8.SPEED (1.5)
 SEG_CLASSES = ("floor", "wall", "door", "furniture", "other")
 FURNITURE = ("bed", "sofa", "armchair", "chair", "diningtable", "coffeetable", "sidetable", "desk", "dresser", "shelvingunit",
              "tvstand", "fridge", "countertop", "cabinet", "drawer", "toilet", "bathtub", "bathtubbasin", "sink", "sinkbasin",
@@ -1143,7 +1145,8 @@ def cmd_render(a) -> int:
             room = rooms_of(pos, house); shot = shooter(c, cam_id, pos)
             for pname in pols:
                 if POLICIES[pname].get("hw8"):
-                    arrays, rec, extra = run_hw8(c, cam_id, house, pos, gf, a.split, hi, seed, pname, lib(a))
+                    arrays, rec, extra = run_hw8(c, cam_id, house, pos, gf, a.split, hi, seed, pname, lib(a), plan_dir=pd_,
+                                                 head_frames=getattr(a, "head_frames", False))
                     np.savez_compressed(od / f"seed_{seed}_{pname}.npz", **extra, **arrays)
                     meta["walks"].append(dict(seed=seed, **rec)); continue
                 arrays, rec = run_walk(shot, pos, psi, goals, gf, room, pname, walk_rng(a.split, hi, seed, pname))
@@ -1168,13 +1171,16 @@ def lib(a):
     return _LIB[p]
 
 
-def run_hw8(c, cam_id, house, plan_pos, plan_gf, split, hi, seed, pname, L, N=None):
+def run_hw8(c, cam_id, house, plan_pos, plan_gf, split, hi, seed, pname, L, N=None, plan_dir=None, head_frames=False):
     """hw8 walk: re-timed body path + head from hw8.motion (its own rng stream), then the eye under POLICIES[pname].
     Stored besides run_walk's arrays: pos_h / head_h (habitat convention, recomputed from the re-timed path and head
     yaw), body_h (travel), travel_deg, state, s_m (route arc length), lib_src (hw8r: library frame per frame), plan
     goal_frames remapped (goal_frames, N = not reached)."""
     from . import hw8
     N = len(plan_pos) if N is None else N
+    if POLICIES[pname].get("novel"):                                           # novelty-biased route from the plan's start
+        reach = np.load(Path(plan_dir) / "reach.npy")
+        plan_pos, plan_gf = hw8.novel_route(reach, rooms_of(reach, house), plan_pos[0], walk_rng(split, hi, seed, pname + ":route"))
     objs = np.array([[o["position"]["x"], o["position"]["z"], o["position"]["y"]] for o in house.get("objects", [])], float).reshape(-1, 3)
     m = hw8.motion(POLICIES[pname]["hw8"], plan_pos, plan_gf, N, L, walk_rng(split, hi, seed, pname + ":motion"),
                    rooms_of(plan_pos, house), objs, rooms_of(objs[:, :2], house) if len(objs) else None)
@@ -1187,6 +1193,9 @@ def run_hw8(c, cam_id, house, plan_pos, plan_gf, split, hi, seed, pname, L, N=No
     bb = np.array([thor.to_habitat(x, zz, q)[2] for (x, zz), q in zip(pos, m["travel_deg"])])
     st = m["state"]; rec.update(dist_m=round(float(m["s"][-1]), 1), pause_share=round(float(np.isin(st, ("pause", "pre_walk")).mean()), 3),
                                 goals_reached=int((m["goal_frames"] < N).sum()))
+    if head_frames:                                                            # preview: the head camera view
+        arrays["head"] = np.stack([shot(t, float(m["head_yaw_deg"][t]), float(m["head_pitch_deg"][t]))[0] for t in range(N)])
+    rec.update(rooms_visited=int(len(set(room.tolist()))))
     return arrays, rec, dict(pos_h=hb[:, :2], head_h=hb[:, 2], body_h=bb, travel_deg=m["travel_deg"], state=st, s_m=m["s"],
                              lib_src=m["src"], goal_frames=m["goal_frames"])
 
@@ -1333,6 +1342,7 @@ def main(argv=None) -> int:
     ap.add_argument("--frames", type=int, default=240)
     ap.add_argument("--shard", default="")
     ap.add_argument("--hw8-lib", default="", help="hw8 Nymeria library npz (hw8 policies; or $HW8_LIB)")
+    ap.add_argument("--head-frames", action="store_true", help="hw8 preview: also store the head camera view")
     a = ap.parse_args(argv[1:] if render else argv)
     return cmd_render(a) if render else cmd_preview(a)
 

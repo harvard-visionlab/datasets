@@ -201,7 +201,7 @@ def complementary(ref, off, dh, tau=0.7):
 # ---------------------------------------------------------------- hw8s: state machine ---------------------------------
 SM = dict(acc=0.8, dec=0.9, p_door=0.25, door_pause=0.5, spont_per_m=0.02, turn_slow=0.5, rate_move=26.0, rate_pause=30.0,
           amp_p50=20.0, amp_sig=0.6, hold_move=0.7, hold_pause=1.4, sway=3.0, sway_hz=0.9, onset_s=0.8,
-          max_move=80.0, max_pause=120.0, pitch_gain=0.5, pitch_sd=8.0)
+          max_move=80.0, max_pause=120.0, pitch_gain=0.5, pitch_sd=8.0, p_sweep=0.7, sweep_amp=(40.0, 90.0), sweep_dps=(35.0, 60.0))
 
 
 def sm_speed(route, stops, doors, N, lib, rng, p=SM):
@@ -231,8 +231,10 @@ def sm_speed(route, stops, doors, N, lib, rng, p=SM):
     return s, paused
 
 
-def sm_head(route, s, paused, targets, lib, rng, p=SM):
-    """Head yaw (deg, world) and pitch for the state machine. targets(t, pos, ref) -> list of (world_yaw, weight)."""
+def sm_head(route, s, paused, targets, lib, rng, p=SM, events=()):
+    """Head yaw (deg, world) and pitch for the state machine. targets(t, pos, ref) -> list of (world_yaw, weight, elev).
+    events: frames (room entries, pause starts) where a slow look-around sweep may start (p_sweep): sweep_amp deg to one
+    side at sweep_dps, a hold, and back (George 2026-12-15: more continuous head turns, as in the Nymeria videos)."""
     N = len(s); pos = route.at(s); ref = travel_ref(pos)
     # base: travel; in a pause hold the arrival direction, then turn to the departure direction in the last onset_s
     base = ref.copy(); ps, pl = runs(paused); m = int(round(p["onset_s"] / DT))
@@ -242,9 +244,19 @@ def sm_head(route, s, paused, targets, lib, rng, p=SM):
         base[k0:e + 1] = arr + wrap(dep - arr) * r[: len(base[k0:e + 1])]
     hm, hpz = float(lib["hp_moving"][1]), float(lib["hp_paused"][1])
     off = np.zeros(N); poff = np.zeros(N); pcur = 0.0; t = 0; cur = 0.0; tt = np.arange(N) * DT; ph = rng.uniform(0, 2 * math.pi)
+    ev = sorted(int(e) for e in events if rng.random() < p["p_sweep"])
     while t < N:
         rate = (p["rate_pause"] if paused[t] else p["rate_move"]) / 60.0
-        gap = max(1, int(round(rng.exponential(1.0 / rate) / DT))); off[t:t + gap] = cur; poff[t:t + gap] = pcur; t += gap
+        gap = max(1, int(round(rng.exponential(1.0 / rate) / DT))); e = next((x for x in ev if t < x <= t + gap), None)
+        if e is not None:                                                      # look-around sweep
+            off[t:e] = cur; poff[t:e] = pcur; t = e; ev = [x for x in ev if x > e]
+            side = rng.choice([-1, 1]); A = rng.uniform(*p["sweep_amp"]); v = rng.uniform(*p["sweep_dps"])
+            for a, b in ((cur, side * A), (side * A, side * A), (side * A, 0.0)):
+                dur = max(2, int(round((abs(b - a) / v if a != b else rng.uniform(0.4, 1.0)) / DT)))
+                r = mj((np.arange(dur) + 1) / dur); L = min(dur, N - t); off[t:t + L] = (a + (b - a) * r)[:L]; poff[t:t + L] = pcur; t += L
+            cur = 0.0
+            continue
+        off[t:t + gap] = cur; poff[t:t + gap] = pcur; t += gap
         if t >= N:
             break
         lim = p["max_pause"] if paused[t] else p["max_move"]
@@ -276,13 +288,49 @@ def sm_head(route, s, paused, targets, lib, rng, p=SM):
     return hy, hp
 
 
+# ---------------------------------------------------------------- novelty route ------------------------------------------
+def novel_route(reach, node_rooms, start, rng, length=200.0, lo=2.0, hi=8.0, nov=2.0):
+    """Goal-to-goal route on the house's reachable grid (plan.House: clearance-weighted shortest paths, Chaikin-smoothed)
+    with a novelty bias (George 2026-12-15: walkers stuck in one room): legs lo-hi m geodesic, never straight back, goal
+    weight (1 + visits of its room)^-nov, a room's visits counted on each arrival. Returns route points [M, 2] and the
+    goal point indices (the stops)."""
+    from . import plan as P
+    h = P.House(np.asarray(reach, float)); cur = h.node(start); last = None; visits = {}; pts = [h.reach[cur][None]]; goals = []; L = 0.0
+    visits[int(node_rooms[cur])] = 1
+    while L < length:
+        d = h.geo[cur]; c = np.nonzero((d >= lo) & (d <= hi))[0]
+        if last is not None and len(c):
+            keep = h.geo[last, c] > d[c] * 0.5; c = c[keep] if keep.any() else c
+        if not len(c):
+            c = np.nonzero(np.isfinite(d) & (d >= 1.0))[0]
+            if not len(c):
+                break
+        w = (1.0 + np.array([visits.get(int(node_rooms[i]), 0) for i in c], float)) ** -nov; g = int(c[rng.choice(len(c), p=w / w.sum())])
+        sp = P.smooth(h.path(cur, g)); pts.append(sp[1:]); L += float(np.hypot(*np.diff(sp, axis=0).T).sum())
+        goals.append(sum(len(x) for x in pts) - 1); r = int(node_rooms[g]); visits[r] = visits.get(r, 0) + 1; last, cur = cur, g
+    return np.concatenate(pts), np.array(goals, int)
+
+
 # ---------------------------------------------------------------- one walk ---------------------------------------------
-def motion(variant, plan_pos, goal_frames, N, lib, rng, plan_rooms=None, objects=None, obj_rooms=None):
+SPEED = 1.5                         # walking speed x Nymeria (George 2026-12-15: "a tad slow, 1.5x"); pauses unchanged
+
+
+def scaled(lib, k):
+    """The library with speeds (and the distances derived from them) x k."""
+    if k == 1.0:
+        return lib
+    key = ("_scaled", k)
+    if key not in lib:
+        lib[key] = dict(lib, spd=lib["spd"] * k, cruise=lib["cruise"] * k, dseg=lib["dseg"] * k, pdist=lib["pdist"] * k)
+    return lib[key]
+
+
+def motion(variant, plan_pos, goal_frames, N, lib, rng, plan_rooms=None, objects=None, obj_rooms=None, speed=SPEED):
     """Re-timed body path and head for one walk. variant 'replay' | 'sm'. plan_pos [M, 2] (x_u, z_u); goal_frames
     (plan frame indices, >= 0); plan_rooms [M] room per plan frame; objects [k, 3] (x_u, z_u, y) with obj_rooms [k].
     Returns dict pos_u [N, 2], travel_deg [N], head_yaw_deg [N], head_pitch_deg [N], state [N] (moving / pause /
     pre_walk / start), goal_frames [len(goal_frames)] (first frame at or past each goal, N if not reached), s [N]."""
-    R = Route(plan_pos); gf = np.asarray(goal_frames, int); stops = R.s_of(R.s_plan[gf])
+    R = Route(plan_pos); gf = np.asarray(goal_frames, int); stops = R.s_of(R.s_plan[gf]); lib = scaled(lib, speed)
     if variant == "replay":
         s, off, hp, src, dh = replay(R, stops, N, lib, rng); pos = R.at(s); ref = travel_ref(pos); hy = complementary(ref, off, dh)
         paused = np.r_[True, np.diff(s) < STILL * DT]
@@ -306,7 +354,8 @@ def motion(variant, plan_pos, goal_frames, N, lib, rng, plan_rooms=None, objects
                     if np.hypot(*q) > 0.5:
                         out.append((float(np.degrees(math.atan2(q[0], q[1]))), 2.0, float(np.degrees(math.atan2(CAM_H - h, np.hypot(*q))))))
             return out
-        hy, hp = sm_head(R, s, paused, targets, lib, rng)
+        ps_, _ = runs(paused); entries = np.nonzero(np.diff(rooms) != 0)[0] + 1 if rooms is not None else []
+        hy, hp = sm_head(R, s, paused, targets, lib, rng, events=list(ps_) + list(entries))
     hp = np.clip(hp, *HP_CAP); state = np.where(paused, "pause", "moving").astype("<U8")
     mv = ~paused; ms, ml = runs(mv)
     for a in ms:

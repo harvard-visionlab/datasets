@@ -50,3 +50,17 @@ def test_eye_rule_runs_with_given_head():
                              np.random.default_rng(2), head_yaw_deg=m["head_yaw_deg"], head_pitch_deg=m["head_pitch_deg"], state=m["state"])
     assert rec["fixations"] > 20 and np.abs(arr["eye_in_head_deg"][:, 0]).max() <= gaze.POLICIES["hw8r"]["yaw_lim"] + 1e-6
     assert np.allclose(arr["head_yaw_deg"], m["head_yaw_deg"])
+
+
+def test_novel_route_spreads_over_rooms():
+    """Three 3x3 m rooms joined by 1 m doors: the novelty route visits every room early and stops at its goals."""
+    import pytest
+    pytest.importorskip("scipy")                          # plan.House (render env); not in the datasets env
+    g = np.arange(0, 3.01, 0.25); room = [(x, z) for x in g for z in g]
+    reach = np.array(room + [(x + 3.5, z) for x, z in room] + [(x + 7.0, z) for x, z in room]
+                     + [(x, z) for x in (3.25,) for z in (1.25, 1.5, 1.75)] + [(x, z) for x in (6.75,) for z in (1.25, 1.5, 1.75)])
+    rooms = np.floor(reach[:, 0] / 3.5).astype(int)
+    pts, goals = hw8.novel_route(reach, rooms, reach[0], np.random.default_rng(0), length=40.0)
+    assert len(goals) >= 5 and goals.max() < len(pts)
+    first = [int(rooms[np.argmin(np.hypot(*(reach - pts[k]).T))]) for k in goals[:4]]
+    assert len(set(first) | {0}) == 3
