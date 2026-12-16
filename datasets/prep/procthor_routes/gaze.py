@@ -223,7 +223,9 @@ POLICIES["gpt7"] = dict(EHB, fix_ms=400.0, r_urg=0.5, lam=3.0, kappa=30.0, antic
 # are carried by the head), world fixation (vor 1) until eye-in-head exceeds yaw_lim, urgency (eye-in-future-head /
 # pick_lim)^2; in pauses / before walking objects are favoured (x pause_obj, route x pause_route) and lower (el0_pause).
 HW8_EYE = dict(POLICIES["gpt7"], head_given=True, yaw_lim=25.0, pick_lim=15.0, lead=4, fix_ms=430.0, el_kinds=("object", "scene"), w_scene=0.15,
-               el0_pause=25.0, pause_obj=2.0, pause_route=0.3)
+               el0_pause=25.0, pause_obj=2.0, pause_route=0.3, a_split=20.0)
+# round 2 (tjepa-redux n10, 2026-12-15: eye-camera rotation p99 55 / 48 deg/frame, target <= ~30): a saccade is at most
+# a_split deg; a larger reorientation is a head turn plus several smaller saccades (the fallback steps a_split towards it)
 POLICIES["hw8r"] = dict(HW8_EYE, hw8="replay")
 POLICIES["hw8s"] = dict(HW8_EYE, hw8="sm")
 SEG_CLASSES = ("floor", "wall", "door", "furniture", "other")
@@ -807,7 +809,7 @@ class Gaze:
             A = math.degrees(math.acos(max(-1.0, min(1.0,
                 math.cos(math.radians(tp)) * math.cos(math.radians(gp)) * math.cos(math.radians(wrap_deg(ty - gy)))
                 + math.sin(math.radians(tp)) * math.sin(math.radians(gp))))))
-            if A < 0.5 or not self.ok(t, P):
+            if A < 0.5 or not self.ok(t, P) or (pol.get("a_split") and A > pol["a_split"]):
                 continue
             if kind in pol.get("el_kinds", ()):                                # eye-level prior: elevation near el0 deg down
                 rel *= math.exp(-abs(tp - el0) / pol["el_tau"])
@@ -818,7 +820,11 @@ class Gaze:
             lim = 0.8 * pol["yaw_lim"]; up = self.hyaw[t] + float(np.clip(wrap_deg(up - self.hyaw[t]), -lim, lim))
         h = math.radians(up if hg else self.hyaw[t]); q = math.radians(self.hpitch[t]) if hg else 0.0
         P = cam + 3.0 * np.array([math.sin(h) * math.cos(q), -math.sin(q), math.cos(h) * math.cos(q)]); ty, tp = look_at(cam, P)
-        return ("heading", P, 1.0, "heading", math.hypot(wrap_deg(ty - gy), tp - gp))
+        A = math.hypot(wrap_deg(ty - gy), tp - gp); am = pol.get("a_split")
+        if am and A > am:                                                      # step a_split deg towards it
+            f = am / A; ty, tp = gy + f * wrap_deg(ty - gy), gp + f * (tp - gp); h, q = math.radians(ty), math.radians(tp)
+            P = cam + 3.0 * np.array([math.sin(h) * math.cos(q), -math.sin(q), math.cos(h) * math.cos(q)]); A = am
+        return ("heading", P, 1.0, "heading", A)
 
     def direction_ehb(self, t, frame):
         pol = self.pol; cam = self.cam(t); dt_s = self.dt / 1000.0
