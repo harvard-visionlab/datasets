@@ -252,6 +252,9 @@ HW8_EYE.update(stair=True, stair_eih=5.0)
 HW8_EYE.update(stair_ms=250.0)
 # round 4e: 4d's onset saccades had no amplitude prior at all (13 % > 30 deg, camera rotation p99 41 deg): the prior
 # applies to the amplitude beyond the intended step, exp(-max(0, A - |aim - gaze|) / lam) (pitch changes, overshoot)
+# round 4f (4e: rotation p99 38 deg): the onset saccade is a saturating e0 step towards the end point too (onset_step);
+# the staircase covers the rest
+HW8_EYE.update(onset_step=True)
 POLICIES["hw8r"] = dict(HW8_EYE, hw8="replay", novel=True)
 POLICIES["hw8s"] = dict(HW8_EYE, hw8="sm", novel=True)
 # round 3 (George 2026-12-15): novel=True: the route is hw8.novel_route (novelty-biased goals on the plan's reachable grid,
@@ -906,7 +909,7 @@ class Gaze:
                 while k + 1 < n and k - t < pol["onset_look"] and wrap_deg(hy[k + 1] - hy[k]) * sd / dt_s >= 0.5 * pol["onset_dps"]:
                     k += 1
                 lim = 0.8 * pol["yaw_lim"]; self.onset_goal = hy[t] + float(np.clip(wrap_deg(hy[k] - hy[t]), -lim, lim))
-                self.onset_pending = True; self.onset_step = bool(catch)
+                self.onset_pending = True; self.onset_step = bool(catch) or bool(pol.get("onset_step"))
             self.turn_dir = sd
             if self.onset_pending and (not sd or wrap_deg(self.onset_goal - y) * sd < pol["onset_min"]):
                 self.onset_pending = False                                     # head stopped, or gaze already there
