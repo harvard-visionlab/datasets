@@ -201,7 +201,8 @@ def complementary(ref, off, dh, tau=0.7):
 # ---------------------------------------------------------------- hw8s: state machine ---------------------------------
 SM = dict(acc=0.8, dec=0.9, p_door=0.25, door_pause=0.5, spont_per_m=0.02, turn_slow=0.5, rate_move=26.0, rate_pause=30.0,
           amp_p50=20.0, amp_sig=0.6, hold_move=0.7, hold_pause=1.4, sway=3.0, sway_hz=0.9, onset_s=0.8,
-          max_move=80.0, max_pause=120.0, pitch_gain=0.5, pitch_sd=8.0, p_sweep=0.7, sweep_amp=(40.0, 90.0), sweep_dps=(35.0, 60.0))
+          max_move=80.0, max_pause=120.0, pitch_gain=0.5, pitch_sd=8.0, p_sweep=0.7, sweep_amp=(40.0, 90.0), sweep_dps=(35.0, 60.0),
+          onset_dps=90.0)
 
 
 def sm_speed(route, stops, doors, N, lib, rng, p=SM):
@@ -240,7 +241,8 @@ def sm_head(route, s, paused, targets, lib, rng, p=SM, events=()):
     base = ref.copy(); ps, pl = runs(paused); m = int(round(p["onset_s"] / DT))
     for a, l in zip(ps, pl):
         arr = ref[max(a - 6, 0)]; dep = ref[min(a + l + 6, N - 1)]; e = a + l
-        base[a:e] = arr; k0 = max(a, e - m); r = mj((np.arange(k0, e + 1) - k0 + 1) / (e + 1 - k0))
+        mm = max(m, int(round(abs(float(wrap(dep - arr))) / p["onset_dps"] / DT)))   # people: ~70-90 deg/s (onset profiles)
+        base[a:e] = arr; k0 = max(a, e - mm); r = mj((np.arange(k0, e + 1) - k0 + 1) / (e + 1 - k0))
         base[k0:e + 1] = arr + wrap(dep - arr) * r[: len(base[k0:e + 1])]
     hm, hpz = float(lib["hp_moving"][1]), float(lib["hp_paused"][1])
     off = np.zeros(N); poff = np.zeros(N); pcur = 0.0; t = 0; cur = 0.0; tt = np.arange(N) * DT; ph = rng.uniform(0, 2 * math.pi)
