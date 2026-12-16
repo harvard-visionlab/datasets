@@ -236,6 +236,11 @@ HW8_EYE.update(yaw_lim=35.0, r_urg=0.15)
 # the head in steps. Aim = gaze + e0 (1 - exp(-E / e0)) towards the future head (E = remaining yaw error; small errors
 # almost fully, large ones in several steps while the head turns); targets weighted exp(-|yaw - aim| / aim_tau) x
 # exp(-A / lam) (no window); with none, the eye goes to the aim point. No amplitude cap (George 2026-12-11: rules, not caps)
+# round 4 (George via tjepa-redux, 2026-12-16: eye and head should be yoked on turns; Nymeria gaze/head gain p50 1.1, gaze
+# held on ~20 % of head moves, hw8 round 3 on ~2/3 of 10-60 deg moves): at the onset of each head movement (head yaw
+# velocity >= onset_dps over the next 2 frames, new or reversed direction) the eye makes a saccade to the aim ahead of the
+# head, unless the gaze is already within onset_min deg of the head lead frames ahead (or beyond it)
+HW8_EYE.update(onset=True, onset_dps=30.0, onset_min=5.0)
 POLICIES["hw8r"] = dict(HW8_EYE, hw8="replay", novel=True)
 POLICIES["hw8s"] = dict(HW8_EYE, hw8="sm", novel=True)
 # round 3 (George 2026-12-15): novel=True: the route is hw8.novel_route (novelty-biased goals on the plan's reachable grid,
@@ -863,7 +868,8 @@ class Gaze:
             self.target, self.tid, self.kind = P, "start", "travel"; self.fix_t0 = t
             self.anchor = (y, p, y, p, self.hyaw[t]); self.fdur = self.rng.gamma(4.0, pol["fix_ms"] / 4.0)
             self.log.append(dict(t=t, id="start", kind="travel", amp_deg=0.0, P=[round(float(x), 3) for x in P], cause="start", a_near=None))
-            self.gy_prev = y; self.gy_hist = [y]; self.gp_hist = [p]; return y, p, False
+            self.gy_prev = y; self.gy_hist = [y]; self.gp_hist = [p]; self.turn_dir, self.onset_pending = 0, False
+            return y, p, False
         # gaze holds the target with stabilisation gain vor; the rest is carried by the head
         ly, lp = look_at(cam, self.target); fy, fp, fyl, fpl, fh = self.anchor; v = pol["vor"]
         y = fy + v * wrap_deg(ly - fyl) + (1.0 - v) * wrap_deg(self.hyaw[t] - fh); p = fp + v * (lp - fpl)
@@ -875,10 +881,20 @@ class Gaze:
         ue, ud = (eih / 20.0) ** 2, (dev / 25.0) ** 2; cause = None
         if pol.get("head_given"):
             ue, ud = (wrap_deg(y - self._fut(t)) / pol["pick_lim"]) ** 2, 0.0
+        if pol.get("onset"):                                                  # head-movement onset: new or reversed direction
+            hv = wrap_deg(self.hyaw[min(t + 2, len(self.hyaw) - 1)] - self.hyaw[t]) / (2 * dt_s)
+            sd = int(np.sign(hv)) if abs(hv) >= pol["onset_dps"] else 0
+            if sd and sd != self.turn_dir:
+                self.onset_pending = True
+            self.turn_dir = sd
+            if self.onset_pending and (not sd or wrap_deg(self._fut(t) - y) * sd < pol["onset_min"]):
+                self.onset_pending = False                                     # head stopped, or gaze already ahead
         if lost:
             cause = "limit"
         elif passed:
             cause = "passed"
+        elif pol.get("onset") and self.onset_pending:
+            cause = "onset"
         elif age >= self.fdur:
             cause = "timer"
         elif self.rng.random() < 1.0 - math.exp(-dt_s * pol["r_urg"] * (ue + ud)):
@@ -886,7 +902,9 @@ class Gaze:
         if cause is None:
             self.gy_prev = y; return y, float(np.clip(p, self.hpitch[t] + PITCH_LIM[0], self.hpitch[t] + PITCH_LIM[1])), False
         oid, P, _, kind, A = self._ehb_pick(t, frame, y, p)
-        if kind == "heading" and cause not in ("limit", "passed"):            # nothing eligible: keep fixating
+        if pol.get("onset"):
+            self.onset_pending = False
+        if kind == "heading" and cause not in ("limit", "passed", "onset"):   # nothing eligible: keep fixating
             self.fdur = age + self.rng.gamma(4.0, pol["fix_ms"] / 4.0)
             self.gy_prev = y; return y, float(np.clip(p, self.hpitch[t] + PITCH_LIM[0], self.hpitch[t] + PITCH_LIM[1])), False
         y, p = look_at(cam, P); self.target, self.tid, self.kind = P, oid, kind; self.fix_t0 = t
