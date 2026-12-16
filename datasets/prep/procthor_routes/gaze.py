@@ -242,6 +242,9 @@ HW8_EYE.update(yaw_lim=35.0, r_urg=0.15)
 # end of the movement, <= 15 frames ahead, within 0.8 x the eye range of the current head), unless the gaze is already
 # within onset_min deg of it; that saccade aims at the end point itself (no e0 partial step)
 HW8_EYE.update(onset=True, onset_dps=30.0, onset_min=5.0, onset_look=15)
+# round 4c (tjepa-redux): large turns as a staircase: while the head is still turning, once it has caught up with the gaze
+# (eye-in-head within stair_eih deg of centre, or behind it) the eye saccades again towards the movement's end point
+HW8_EYE.update(stair=True, stair_eih=5.0)
 POLICIES["hw8r"] = dict(HW8_EYE, hw8="replay", novel=True)
 POLICIES["hw8s"] = dict(HW8_EYE, hw8="sm", novel=True)
 # round 3 (George 2026-12-15): novel=True: the route is hw8.novel_route (novelty-biased goals on the plan's reachable grid,
@@ -887,7 +890,9 @@ class Gaze:
         if pol.get("onset"):                                                  # head-movement onset: new or reversed direction
             hy, n = self.hyaw, len(self.hyaw); hv = wrap_deg(hy[t] - hy[t - 1]) / dt_s
             sd = int(np.sign(hv)) if abs(hv) >= pol["onset_dps"] else 0
-            if sd and sd != self.turn_dir:                                     # where this head movement ends
+            catch = (pol.get("stair") and sd and sd == self.turn_dir and not self.onset_pending
+                     and wrap_deg(y - hy[t]) * sd <= pol["stair_eih"])
+            if sd and (sd != self.turn_dir or catch):                          # where this head movement ends
                 k = t
                 while k + 1 < n and k - t < pol["onset_look"] and wrap_deg(hy[k + 1] - hy[k]) * sd / dt_s >= 0.5 * pol["onset_dps"]:
                     k += 1
