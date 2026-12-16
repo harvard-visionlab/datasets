@@ -189,12 +189,14 @@ def replay(route, stops, N, lib, rng, w=W_COST):
     return s, wrap(off), hp, src, dh
 
 
-def complementary(ref, off, dh, tau=0.7):
+def complementary(ref, off, dh, tau=0.7, tgt_wn=None):
     """Head yaw: the human's own head rotation per frame (dh, world) plus a slow pull (time constant tau s) towards the
     walk's travel + the human offset, so head kinematics stay human while the head stays anchored to this route."""
     n = len(ref); hy = np.zeros(n); hy[0] = ref[0] + off[0]; k = 1.0 - math.exp(-DT / tau)
+    tg = np.degrees(np.unwrap(np.radians(np.asarray(ref, float) + off)))
+    tg = inertia(tg, tgt_wn) if tgt_wn else tg                                 # smooth pull target (route kinks, cross-fades)
     for t in range(1, n):
-        h = hy[t - 1] + dh[t]; hy[t] = h + wrap(ref[t] + off[t] - h) * k
+        h = hy[t - 1] + dh[t]; hy[t] = h + wrap(tg[t] - h) * k
     return wrap(hy)
 
 
@@ -295,6 +297,8 @@ def sm_head(route, s, paused, targets, lib, rng, p=SM, events=()):
             cur = goal; pcur = pgoal
     v = np.r_[0.0, np.hypot(*np.diff(pos, axis=0).T) / DT]
     sway = p["sway"] * np.clip(v / 1.0, 0, 1.2) * np.sin(2 * math.pi * p["sway_hz"] * tt + ph)
+    if p.get("base_wn"):                                                       # smooth the travel component (route kinks)
+        base = inertia(np.degrees(np.unwrap(np.radians(base))), p["base_wn"])
     hy = wrap(base + off + sway)
     tgt = np.where(paused, hpz, hm) + poff; hp = np.zeros(N); hp[0] = tgt[0]; k = 1.0 - math.exp(-DT / 0.4)
     for t in range(1, N):
@@ -339,14 +343,14 @@ def scaled(lib, k):
     return lib[key]
 
 
-def motion(variant, plan_pos, goal_frames, N, lib, rng, plan_rooms=None, objects=None, obj_rooms=None, speed=SPEED, head_wn=None, head_zeta=1.0):
+def motion(variant, plan_pos, goal_frames, N, lib, rng, plan_rooms=None, objects=None, obj_rooms=None, speed=SPEED, head_wn=None, head_zeta=1.0, part_wn=None):
     """Re-timed body path and head for one walk. variant 'replay' | 'sm'. plan_pos [M, 2] (x_u, z_u); goal_frames
     (plan frame indices, >= 0); plan_rooms [M] room per plan frame; objects [k, 3] (x_u, z_u, y) with obj_rooms [k].
     Returns dict pos_u [N, 2], travel_deg [N], head_yaw_deg [N], head_pitch_deg [N], state [N] (moving / pause /
     pre_walk / start), goal_frames [len(goal_frames)] (first frame at or past each goal, N if not reached), s [N]."""
     R = Route(plan_pos); gf = np.asarray(goal_frames, int); stops = R.s_of(R.s_plan[gf]); lib = scaled(lib, speed)
     if variant == "replay":
-        s, off, hp, src, dh = replay(R, stops, N, lib, rng); pos = R.at(s); ref = travel_ref(pos); hy = complementary(ref, off, dh)
+        s, off, hp, src, dh = replay(R, stops, N, lib, rng); pos = R.at(s); ref = travel_ref(pos); hy = complementary(ref, off, dh, tgt_wn=part_wn)
         paused = np.r_[True, np.diff(s) < STILL * DT]
     else:
         doors = R.s_of(R.s_plan[1:][np.diff(plan_rooms) != 0]) if plan_rooms is not None else np.zeros(0)
@@ -369,7 +373,7 @@ def motion(variant, plan_pos, goal_frames, N, lib, rng, plan_rooms=None, objects
                         out.append((float(np.degrees(math.atan2(q[0], q[1]))), 2.0, float(np.degrees(math.atan2(CAM_H - h, np.hypot(*q))))))
             return out
         ps_, _ = runs(paused); entries = np.nonzero(np.diff(rooms) != 0)[0] + 1 if rooms is not None else []
-        hy, hp = sm_head(R, s, paused, targets, lib, rng, events=list(ps_) + list(entries))
+        hy, hp = sm_head(R, s, paused, targets, lib, rng, p=dict(SM, base_wn=part_wn), events=list(ps_) + list(entries))
     if head_wn:                                                                # head inertia (second-order)
         hy = wrap(inertia(np.degrees(np.unwrap(np.radians(hy))), head_wn, head_zeta))
         hp = inertia(np.asarray(hp, float), head_wn, head_zeta)
