@@ -219,14 +219,16 @@ POLICIES["gpt7"] = dict(EHB, fix_ms=400.0, r_urg=0.5, lam=3.0, kappa=30.0, antic
 # windows, wall art, small objects, unlabelled pixels)
 # hw8 (approved by George 2026-12-15; see hw8.py): body moves along the goalwalks route at human speed with stop-and-go,
 # head from hw8.motion (hw8r = Nymeria replay, hw8s = state machine). Shared eye rule = gpt7 targets with the head given:
-# a target must lie within pick_lim deg of where the head will be lead frames later (eye leads head ~0.35 s; large shifts
+# round 1: a target had to lie within pick_lim deg of the head lead frames later (round 2: soft aim, below; pick_lim now
+# only scales the urgency term) (eye leads head ~0.35 s; large shifts
 # are carried by the head), world fixation (vor 1) until eye-in-head exceeds yaw_lim, urgency (eye-in-future-head /
 # pick_lim)^2; in pauses / before walking objects are favoured (x pause_obj, route x pause_route) and lower (el0_pause).
 HW8_EYE = dict(POLICIES["gpt7"], head_given=True, yaw_lim=25.0, pick_lim=15.0, lead=4, fix_ms=430.0, el_kinds=("object", "scene"), w_scene=0.15,
-               el0_pause=25.0, pause_obj=2.0, pause_route=0.3, e0=25.0)
-# round 2 (tjepa-redux n10, 2026-12-15: eye-camera rotation p99 55 / 48 deg/frame, target <= ~30): with nothing to fixate
-# near the head, the eye covers part of the remaining gaze error E per saccade, A = e0 (1 - exp(-E / e0)) (small errors
-# almost fully, large ones in several steps while the head turns); no amplitude cap (George 2026-12-11: rules, not caps)
+               el0_pause=25.0, pause_obj=2.0, pause_route=0.3, e0=15.0, aim_tau=6.0)
+# round 2 (tjepa-redux n10, 2026-12-15: eye-camera rotation p99 55 / 48 deg/frame, target <= ~30): the eye catches up with
+# the head in steps. Aim = gaze + e0 (1 - exp(-E / e0)) towards the future head (E = remaining yaw error; small errors
+# almost fully, large ones in several steps while the head turns); targets weighted exp(-|yaw - aim| / aim_tau) x
+# exp(-A / lam) (no window); with none, the eye goes to the aim point. No amplitude cap (George 2026-12-11: rules, not caps)
 POLICIES["hw8r"] = dict(HW8_EYE, hw8="replay")
 POLICIES["hw8s"] = dict(HW8_EYE, hw8="sm")
 SEG_CLASSES = ("floor", "wall", "door", "furniture", "other")
@@ -801,10 +803,11 @@ class Gaze:
         hg = pol.get("head_given"); still = self._still(t)
         up = self._fut(t) if hg else self._ahead_yaw(min(t + pol["antic"], n - 1), pol["up_d"])
         up = self.hyaw[t] if up is None else up; best = []; el0 = pol.get("el0_pause", pol.get("el0")) if still else pol.get("el0")
+        if hg:                   # aim: a saturating step from the gaze towards the future head (within the eye range now)
+            lim = 0.8 * pol["yaw_lim"]; up = self.hyaw[t] + float(np.clip(wrap_deg(up - self.hyaw[t]), -lim, lim))
+            E = wrap_deg(up - gy); aim = gy + math.copysign(pol["e0"] * (1.0 - math.exp(-abs(E) / pol["e0"])), E)
         for oid, P, rel, kind in self._ehb_cands(t, frame):
             ty, tp = look_at(cam, P)
-            if hg and abs(wrap_deg(ty - up)) > pol["pick_lim"]:
-                continue
             if still:
                 rel *= pol.get("pause_obj", 1.0) if kind == "object" else pol.get("pause_route", 1.0) if kind in ("travel", "path") else 1.0
             A = math.degrees(math.acos(max(-1.0, min(1.0,
@@ -814,11 +817,10 @@ class Gaze:
                 continue
             if kind in pol.get("el_kinds", ()):                                # eye-level prior: elevation near el0 deg down
                 rel *= math.exp(-abs(tp - el0) / pol["el_tau"])
-            best.append((oid, P, rel * math.exp(-abs(wrap_deg(ty - up)) / pol["kappa"]) * math.exp(-A / pol["lam"]), kind, A))
+            d = abs(wrap_deg(ty - aim)) / pol["aim_tau"] if hg else abs(wrap_deg(ty - up)) / pol["kappa"]
+            best.append((oid, P, rel * math.exp(-d) * math.exp(-A / pol["lam"]), kind, A))
         if best:
             w = np.array([c[2] for c in best]); return best[self.rng.choice(len(best), p=w / w.sum())]
-        if hg:                                                                 # fallback inside the eye range of the head now
-            lim = 0.8 * pol["yaw_lim"]; up = self.hyaw[t] + float(np.clip(wrap_deg(up - self.hyaw[t]), -lim, lim))
         h = math.radians(up if hg else self.hyaw[t]); q = math.radians(self.hpitch[t]) if hg else 0.0
         P = cam + 3.0 * np.array([math.sin(h) * math.cos(q), -math.sin(q), math.cos(h) * math.cos(q)]); ty, tp = look_at(cam, P)
         A = math.hypot(wrap_deg(ty - gy), tp - gp); e0 = pol.get("e0")
