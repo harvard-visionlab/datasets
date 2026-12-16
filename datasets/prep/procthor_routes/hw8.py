@@ -33,6 +33,7 @@ TURN_D = (0.75, 1.5, 3.0)           # turn-profile distances, m
 STILL = 0.2                         # m/s: below = stopped (shared metric code)
 PAUSE_CAP_S = 5.0                   # library windows with longer pauses are never chosen (no long pauses: George)
 NAV_STATES = ("moving", "slow", "pause")
+CAM_H = 1.454                       # eye height of the walks (thor.CAM_H), m
 
 
 def wrap(a):
@@ -118,11 +119,23 @@ def load_library(path):
 
 # ---------------------------------------------------------------- route geometry -------------------------------------
 class Route:
-    """The plan path as a function of arc length s (m)."""
+    """The plan path as a function of arc length s (m). smooth: Gaussian sigma (m) along the arc, so grid-path corners
+    are cut as people do (a 90 deg corner by ~0.1 m at 0.3 m); goal arc lengths keep their order (map with .s_of)."""
 
-    def __init__(self, pos):
-        self.pos = np.asarray(pos, float); self.s = np.r_[0.0, np.cumsum(np.hypot(*np.diff(self.pos, axis=0).T))]
-        self.end = float(self.s[-1])
+    def __init__(self, pos, smooth=0.3, step=0.05):
+        P = np.asarray(pos, float); s = np.r_[0.0, np.cumsum(np.hypot(*np.diff(P, axis=0).T))]; self.s_plan = s
+        if smooth and s[-1] > 0:
+            u = np.arange(0.0, s[-1] + 1e-9, step); Q = np.stack([np.interp(u, s, P[:, 0]), np.interp(u, s, P[:, 1])], -1)
+            k = int(3 * smooth / step); g = np.exp(-0.5 * (np.arange(-k, k + 1) * step / smooth) ** 2); g /= g.sum()
+            Q = np.stack([np.convolve(np.pad(Q[:, i], k, mode="edge"), g, "valid") for i in range(2)], -1)
+            sq = np.r_[0.0, np.cumsum(np.hypot(*np.diff(Q, axis=0).T))]; self._map = (u, sq); P, s = Q, sq
+        else:
+            self._map = (s, s)
+        self.pos, self.s = P, s; self.end = float(self.s[-1])
+
+    def s_of(self, s_plan):
+        """Arc length on this (smoothed) route of the plan arc length s_plan."""
+        return np.interp(s_plan, *self._map)
 
     def at(self, s):
         s = np.clip(s, 0.0, self.end); return np.stack([np.interp(s, self.s, self.pos[:, 0]), np.interp(s, self.s, self.pos[:, 1])], -1)
@@ -175,7 +188,7 @@ def replay(route, stops, N, lib, rng, w=W_COST):
 # ---------------------------------------------------------------- hw8s: state machine ---------------------------------
 SM = dict(acc=0.8, dec=0.9, p_door=0.25, door_pause=0.5, spont_per_m=0.02, turn_slow=0.5, rate_move=26.0, rate_pause=30.0,
           amp_p50=20.0, amp_sig=0.6, hold_move=0.7, hold_pause=1.4, sway=3.0, sway_hz=0.9, onset_s=0.8,
-          max_move=80.0, max_pause=120.0)
+          max_move=80.0, max_pause=120.0, pitch_gain=0.5, pitch_sd=8.0)
 
 
 def sm_speed(route, stops, doors, N, lib, rng, p=SM):
@@ -214,33 +227,37 @@ def sm_head(route, s, paused, targets, lib, rng, p=SM):
         arr = ref[max(a - 6, 0)]; dep = ref[min(a + l + 6, N - 1)]; e = a + l
         base[a:e] = arr; k0 = max(a, e - m); r = mj((np.arange(k0, e + 1) - k0 + 1) / (e + 1 - k0))
         base[k0:e + 1] = arr + wrap(dep - arr) * r[: len(base[k0:e + 1])]
-    off = np.zeros(N); t = 0; cur = 0.0; tt = np.arange(N) * DT; ph = rng.uniform(0, 2 * math.pi)
+    hm, hpz = float(lib["hp_moving"][1]), float(lib["hp_paused"][1])
+    off = np.zeros(N); poff = np.zeros(N); pcur = 0.0; t = 0; cur = 0.0; tt = np.arange(N) * DT; ph = rng.uniform(0, 2 * math.pi)
     while t < N:
         rate = (p["rate_pause"] if paused[t] else p["rate_move"]) / 60.0
-        gap = max(1, int(round(rng.exponential(1.0 / rate) / DT))); off[t:t + gap] = cur; t += gap
+        gap = max(1, int(round(rng.exponential(1.0 / rate) / DT))); off[t:t + gap] = cur; poff[t:t + gap] = pcur; t += gap
         if t >= N:
             break
         lim = p["max_pause"] if paused[t] else p["max_move"]
-        cands = [(wrap(y - base[t]), wt) for y, wt in targets(t, pos[t], base[t]) if abs(wrap(y - base[t])) <= lim]
+        cands = [(wrap(y - base[t]), wt, el) for y, wt, el in targets(t, pos[t], base[t]) if abs(wrap(y - base[t])) <= lim]
+        hb = hpz if paused[t] else hm
         if cands and rng.random() < 0.8:
             o = np.array([c[0] for c in cands]); wt = np.array([c[1] for c in cands]) * np.exp(-np.abs(wrap(o - cur)) / 40.0)
-            goal = float(o[rng.choice(len(o), p=wt / wt.sum())])
+            ci = rng.choice(len(o), p=wt / wt.sum()); goal = float(o[ci]); pgoal = p["pitch_gain"] * (cands[ci][2] - hb)
         else:
             goal = float(np.clip(cur + rng.choice([-1, 1]) * rng.lognormal(math.log(p["amp_p50"]), p["amp_sig"]), -lim, lim))
+            pgoal = float(rng.normal(0.0, p["pitch_sd"]))
         A = abs(goal - cur); dur = max(2, int(round((0.25 + A / 120.0) / DT)))
-        r = mj((np.arange(dur) + 1) / dur); seg = cur + (goal - cur) * r; L = min(dur, N - t); off[t:t + L] = seg[:L]; t += L
+        r = mj((np.arange(dur) + 1) / dur); seg = cur + (goal - cur) * r; L = min(dur, N - t); off[t:t + L] = seg[:L]
+        poff[t:t + L] = (pcur + (pgoal - pcur) * r)[:L]; t += L
         hold = max(1, int(round(rng.gamma(2.0, (p["hold_pause"] if t < N and paused[min(t, N - 1)] else p["hold_move"]) / 2.0) / DT)))
-        L = min(hold, N - t); off[t:t + L] = goal; t += L
+        L = min(hold, N - t); off[t:t + L] = goal; poff[t:t + L] = pgoal; t += L
         if t < N and rng.random() < 0.7:                                       # return towards travel
             back = goal * rng.uniform(0.0, 0.3); dur = max(2, int(round((0.25 + abs(goal - back) / 120.0) / DT)))
-            r = mj((np.arange(dur) + 1) / dur); L = min(dur, N - t); off[t:t + L] = (goal + (back - goal) * r)[:L]; t += L; cur = back
+            r = mj((np.arange(dur) + 1) / dur); L = min(dur, N - t); off[t:t + L] = (goal + (back - goal) * r)[:L]
+            poff[t:t + L] = (pgoal * (1 - r))[:L]; t += L; cur = back; pcur = 0.0
         else:
-            cur = goal
+            cur = goal; pcur = pgoal
     v = np.r_[0.0, np.hypot(*np.diff(pos, axis=0).T) / DT]
     sway = p["sway"] * np.clip(v / 1.0, 0, 1.2) * np.sin(2 * math.pi * p["sway_hz"] * tt + ph)
     hy = wrap(base + off + sway)
-    hm, hpz = float(lib["hp_moving"][1]), float(lib["hp_paused"][1])
-    tgt = np.where(paused, hpz, hm); hp = np.zeros(N); hp[0] = tgt[0]; k = 1.0 - math.exp(-DT / 0.4)
+    tgt = np.where(paused, hpz, hm) + poff; hp = np.zeros(N); hp[0] = tgt[0]; k = 1.0 - math.exp(-DT / 0.4)
     for t in range(1, N):
         hp[t] = hp[t - 1] + (tgt[t] - hp[t - 1]) * k
     return hy, hp
@@ -252,14 +269,15 @@ def motion(variant, plan_pos, goal_frames, N, lib, rng, plan_rooms=None, objects
     (plan frame indices, >= 0); plan_rooms [M] room per plan frame; objects [k, 3] (x_u, z_u, y) with obj_rooms [k].
     Returns dict pos_u [N, 2], travel_deg [N], head_yaw_deg [N], head_pitch_deg [N], state [N] (moving / pause /
     pre_walk / start), goal_frames [len(goal_frames)] (first frame at or past each goal, N if not reached), s [N]."""
-    R = Route(plan_pos); gf = np.asarray(goal_frames, int); stops = R.s[gf]
+    R = Route(plan_pos); gf = np.asarray(goal_frames, int); stops = R.s_of(R.s_plan[gf])
     if variant == "replay":
         s, off, hp, src = replay(R, stops, N, lib, rng); pos = R.at(s); ref = travel_ref(pos); hy = wrap(ref + off)
         paused = np.r_[True, np.diff(s) < STILL * DT]
     else:
-        doors = R.s[1:][np.diff(plan_rooms) != 0] if plan_rooms is not None else np.zeros(0)
+        doors = R.s_of(R.s_plan[1:][np.diff(plan_rooms) != 0]) if plan_rooms is not None else np.zeros(0)
         s, paused = sm_speed(R, stops, doors, N, lib, rng); pos = R.at(s); ref = travel_ref(pos); src = np.full(N, -1)
-        rooms = None if plan_rooms is None else np.asarray(plan_rooms)[np.clip(np.searchsorted(R.s, s), 0, len(R.s) - 1)]
+        sp_ = np.interp(s, R._map[1], R._map[0])                                # back to plan arc length
+        rooms = None if plan_rooms is None else np.asarray(plan_rooms)[np.clip(np.searchsorted(R.s_plan, sp_), 0, len(R.s_plan) - 1)]
 
         def targets(t, p_, b):
             out = []
@@ -267,12 +285,13 @@ def motion(variant, plan_pos, goal_frames, N, lib, rng, plan_rooms=None, objects
                 d = objects[:, :2] - p_; dist = np.hypot(d[:, 0], d[:, 1]); m = (dist > 1.0) & (dist < 6.0)
                 if rooms is not None and obj_rooms is not None:
                     m &= obj_rooms == rooms[t]
-                out += [(float(np.degrees(math.atan2(a, b_))), 1.0) for a, b_ in d[m]]
-            for x, wt in ((stops[stops > s[t]], 2.0), (doors[doors > s[t]] if len(doors) else doors, 2.0)):
+                out += [(float(np.degrees(math.atan2(a, b_))), 1.0, float(np.degrees(math.atan2(CAM_H - y, r))))
+                        for (a, b_), y, r in zip(d[m], objects[m, 2], dist[m])]
+            for x, h in ((stops[stops > s[t]], 0.0), (doors[doors > s[t]] if len(doors) else doors, 1.0)):   # goal floor point, doorway
                 if len(x) and x[0] - s[t] < 6.0:
                     q = R.at(x[0]) - p_
                     if np.hypot(*q) > 0.5:
-                        out.append((float(np.degrees(math.atan2(q[0], q[1]))), wt))
+                        out.append((float(np.degrees(math.atan2(q[0], q[1]))), 2.0, float(np.degrees(math.atan2(CAM_H - h, np.hypot(*q))))))
             return out
         hy, hp = sm_head(R, s, paused, targets, lib, rng)
     state = np.where(paused, "pause", "moving").astype("<U8")
