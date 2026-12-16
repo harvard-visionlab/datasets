@@ -223,9 +223,10 @@ POLICIES["gpt7"] = dict(EHB, fix_ms=400.0, r_urg=0.5, lam=3.0, kappa=30.0, antic
 # are carried by the head), world fixation (vor 1) until eye-in-head exceeds yaw_lim, urgency (eye-in-future-head /
 # pick_lim)^2; in pauses / before walking objects are favoured (x pause_obj, route x pause_route) and lower (el0_pause).
 HW8_EYE = dict(POLICIES["gpt7"], head_given=True, yaw_lim=25.0, pick_lim=15.0, lead=4, fix_ms=430.0, el_kinds=("object", "scene"), w_scene=0.15,
-               el0_pause=25.0, pause_obj=2.0, pause_route=0.3, a_split=20.0)
-# round 2 (tjepa-redux n10, 2026-12-15: eye-camera rotation p99 55 / 48 deg/frame, target <= ~30): a saccade is at most
-# a_split deg; a larger reorientation is a head turn plus several smaller saccades (the fallback steps a_split towards it)
+               el0_pause=25.0, pause_obj=2.0, pause_route=0.3, e0=25.0)
+# round 2 (tjepa-redux n10, 2026-12-15: eye-camera rotation p99 55 / 48 deg/frame, target <= ~30): with nothing to fixate
+# near the head, the eye covers part of the remaining gaze error E per saccade, A = e0 (1 - exp(-E / e0)) (small errors
+# almost fully, large ones in several steps while the head turns); no amplitude cap (George 2026-12-11: rules, not caps)
 POLICIES["hw8r"] = dict(HW8_EYE, hw8="replay")
 POLICIES["hw8s"] = dict(HW8_EYE, hw8="sm")
 SEG_CLASSES = ("floor", "wall", "door", "furniture", "other")
@@ -809,7 +810,7 @@ class Gaze:
             A = math.degrees(math.acos(max(-1.0, min(1.0,
                 math.cos(math.radians(tp)) * math.cos(math.radians(gp)) * math.cos(math.radians(wrap_deg(ty - gy)))
                 + math.sin(math.radians(tp)) * math.sin(math.radians(gp))))))
-            if A < 0.5 or not self.ok(t, P) or (pol.get("a_split") and A > pol["a_split"]):
+            if A < 0.5 or not self.ok(t, P):
                 continue
             if kind in pol.get("el_kinds", ()):                                # eye-level prior: elevation near el0 deg down
                 rel *= math.exp(-abs(tp - el0) / pol["el_tau"])
@@ -820,9 +821,9 @@ class Gaze:
             lim = 0.8 * pol["yaw_lim"]; up = self.hyaw[t] + float(np.clip(wrap_deg(up - self.hyaw[t]), -lim, lim))
         h = math.radians(up if hg else self.hyaw[t]); q = math.radians(self.hpitch[t]) if hg else 0.0
         P = cam + 3.0 * np.array([math.sin(h) * math.cos(q), -math.sin(q), math.cos(h) * math.cos(q)]); ty, tp = look_at(cam, P)
-        A = math.hypot(wrap_deg(ty - gy), tp - gp); am = pol.get("a_split")
-        if am and A > am:                                                      # step a_split deg towards it
-            f = am / A; ty, tp = gy + f * wrap_deg(ty - gy), gp + f * (tp - gp); h, q = math.radians(ty), math.radians(tp)
+        A = math.hypot(wrap_deg(ty - gy), tp - gp); e0 = pol.get("e0")
+        if e0 and A > 0.5:                                                     # cover part of the error: e0 (1 - exp(-E / e0))
+            am = e0 * (1.0 - math.exp(-A / e0)); f = am / A; ty, tp = gy + f * wrap_deg(ty - gy), gp + f * (tp - gp); h, q = math.radians(ty), math.radians(tp)
             P = cam + 3.0 * np.array([math.sin(h) * math.cos(q), -math.sin(q), math.cos(h) * math.cos(q)]); A = am
         return ("heading", P, 1.0, "heading", A)
 
