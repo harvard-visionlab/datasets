@@ -198,6 +198,17 @@ def complementary(ref, off, dh, tau=0.7):
     return wrap(hy)
 
 
+def inertia(y, wn, sub=4):
+    """Head inertia (George 2026-12-16: head turns looked jerky): critically damped second-order follower of the planned
+    head angle y (deg, unwrapped), natural frequency wn rad/s (lag ~2 / wn s, acceleration bounded by the plant)."""
+    x, v, out, h = float(y[0]), 0.0, np.empty(len(y)), DT / sub
+    for t, u in enumerate(y):
+        for _ in range(sub):
+            v += (wn * wn * (u - x) - 2.0 * wn * v) * h; x += v * h
+        out[t] = x
+    return out
+
+
 # ---------------------------------------------------------------- hw8s: state machine ---------------------------------
 SM = dict(acc=0.8, dec=0.9, p_door=0.25, door_pause=0.5, spont_per_m=0.02, turn_slow=0.5, rate_move=26.0, rate_pause=30.0,
           amp_p50=20.0, amp_sig=0.6, hold_move=0.7, hold_pause=1.4, sway=3.0, sway_hz=0.9, onset_s=0.8,
@@ -327,7 +338,7 @@ def scaled(lib, k):
     return lib[key]
 
 
-def motion(variant, plan_pos, goal_frames, N, lib, rng, plan_rooms=None, objects=None, obj_rooms=None, speed=SPEED):
+def motion(variant, plan_pos, goal_frames, N, lib, rng, plan_rooms=None, objects=None, obj_rooms=None, speed=SPEED, head_wn=None):
     """Re-timed body path and head for one walk. variant 'replay' | 'sm'. plan_pos [M, 2] (x_u, z_u); goal_frames
     (plan frame indices, >= 0); plan_rooms [M] room per plan frame; objects [k, 3] (x_u, z_u, y) with obj_rooms [k].
     Returns dict pos_u [N, 2], travel_deg [N], head_yaw_deg [N], head_pitch_deg [N], state [N] (moving / pause /
@@ -358,6 +369,8 @@ def motion(variant, plan_pos, goal_frames, N, lib, rng, plan_rooms=None, objects
             return out
         ps_, _ = runs(paused); entries = np.nonzero(np.diff(rooms) != 0)[0] + 1 if rooms is not None else []
         hy, hp = sm_head(R, s, paused, targets, lib, rng, events=list(ps_) + list(entries))
+    if head_wn:                                                                # head inertia (second-order)
+        hy = wrap(inertia(np.degrees(np.unwrap(np.radians(hy))), head_wn)); hp = inertia(np.asarray(hp, float), head_wn)
     hp = np.clip(hp, *HP_CAP); state = np.where(paused, "pause", "moving").astype("<U8")
     mv = ~paused; ms, ml = runs(mv)
     for a in ms:
