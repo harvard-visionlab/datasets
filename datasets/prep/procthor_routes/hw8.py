@@ -4,7 +4,7 @@ Approved by George 2026-12-15 (hw8 proposal). The goalwalks route (plan pos_u, 0
 but the walker now moves along it at human speed with stop-and-go and human head motion; the frame count (1000 x 88.5 ms)
 is fixed, so a walk covers about half its route. Two variants share the eye rule in gaze.py:
 
-  hw8r  replay ("motion matching"): every SEG frames (2 s) pick the Nymeria window (walking scenarios, navigation
+  hw8r  replay ("motion matching", head via complementary(): human world head rotation + slow pull to travel + offset): every SEG frames (2 s) pick the Nymeria window (walking scenarios, navigation
         stretches = walking + pauses < 10 s, no long stills) whose upcoming turn profile (route turn 0.75 / 1.5 / 3 m
         ahead), start state (speed, head offset, head pitch) and stop demand (goal arrival -> a pause starting at the same
         distance) match the walk; play its speed along the path, head yaw relative to travel and head pitch, with a
@@ -158,7 +158,8 @@ def replay(route, stops, N, lib, rng, w=W_COST):
     stops: arc lengths where the walk should pause (goal arrivals). Returns s [N], off [N], hp [N], src [N] (library idx)."""
     cand = np.nonzero(lib["valid"])[0][::w["step"]]
     F = {k: lib[k][cand] for k in ("spd", "off", "hp", "dseg", "pdist") + tuple(f"turn{d}" for d in TURN_D)}
-    s = np.zeros(N); off = np.zeros(N); hp = np.zeros(N); src = np.zeros(N, np.int64)
+    s = np.zeros(N); off = np.zeros(N); hp = np.zeros(N); src = np.zeros(N, np.int64); dh = np.zeros(N)
+    hw = lib["ref"].astype(float) + lib["off"].astype(float)
     pos_s, cur = 0.0, None; t = 0; stops = np.sort(np.asarray(stops, float))
     while t < N:
         tr = route.turns(pos_s); c = sum(np.abs(wrap(F[f"turn{d}"] - tr[j])) for j, d in enumerate(TURN_D)) / w["turn"]
@@ -181,8 +182,18 @@ def replay(route, stops, N, lib, rng, w=W_COST):
             sp = sp + (cur[0] - sp[0]) * f; of = of + wrap(cur[1] - of[0]) * f; hq = hq + (cur[2] - hq[0]) * f
         for k in range(L):
             pos_s = min(pos_s + max(sp[k], 0.0) * DT, route.end); s[t + k] = pos_s; off[t + k] = of[k]; hp[t + k] = hq[k]; src[t + k] = i0 + k
+            j = i0 + k; dh[t + k] = wrap(hw[j] - hw[j - 1]) if j > 0 and lib["stretch"][j - 1] == lib["stretch"][j] else 0.0
         cur = (sp[-1], of[-1], hq[-1]); t += L
-    return s, wrap(off), hp, src
+    return s, wrap(off), hp, src, dh
+
+
+def complementary(ref, off, dh, tau=0.7):
+    """Head yaw: the human's own head rotation per frame (dh, world) plus a slow pull (time constant tau s) towards the
+    walk's travel + the human offset, so head kinematics stay human while the head stays anchored to this route."""
+    n = len(ref); hy = np.zeros(n); hy[0] = ref[0] + off[0]; k = 1.0 - math.exp(-DT / tau)
+    for t in range(1, n):
+        h = hy[t - 1] + dh[t]; hy[t] = h + wrap(ref[t] + off[t] - h) * k
+    return wrap(hy)
 
 
 # ---------------------------------------------------------------- hw8s: state machine ---------------------------------
@@ -271,7 +282,7 @@ def motion(variant, plan_pos, goal_frames, N, lib, rng, plan_rooms=None, objects
     pre_walk / start), goal_frames [len(goal_frames)] (first frame at or past each goal, N if not reached), s [N]."""
     R = Route(plan_pos); gf = np.asarray(goal_frames, int); stops = R.s_of(R.s_plan[gf])
     if variant == "replay":
-        s, off, hp, src = replay(R, stops, N, lib, rng); pos = R.at(s); ref = travel_ref(pos); hy = wrap(ref + off)
+        s, off, hp, src, dh = replay(R, stops, N, lib, rng); pos = R.at(s); ref = travel_ref(pos); hy = complementary(ref, off, dh)
         paused = np.r_[True, np.diff(s) < STILL * DT]
     else:
         doors = R.s_of(R.s_plan[1:][np.diff(plan_rooms) != 0]) if plan_rooms is not None else np.zeros(0)
