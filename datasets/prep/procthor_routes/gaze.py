@@ -225,7 +225,10 @@ POLICIES["gpt7"] = dict(EHB, fix_ms=400.0, r_urg=0.5, lam=3.0, kappa=30.0, antic
 # pick_lim)^2; in pauses / before walking objects are favoured (x pause_obj, route x pause_route) and lower (el0_pause).
 HW8_EYE = dict(POLICIES["gpt7"], head_given=True, yaw_lim=25.0, pick_lim=15.0, lead=4, fix_ms=430.0, el_kinds=("object", "scene"), w_scene=0.15,
                el0_pause=25.0, pause_obj=2.0, pause_route=0.3, e0=15.0, aim_tau=6.0)
-HW8_EYE.update(fix_ms=550.0, r_urg=0.25)  # round 2d: 2c made 4.5 / 3.4 saccades/s (humans 1.3-1.8 >= 5 deg)
+# round 2e: 2c/2d made 4.0 / 3.0 saccades/s (humans 1.3-1.8 >= 5 deg), 60 % forced by the eye range while the head turns:
+# the eye aims further ahead of the head (lead 6 frames = 0.53 s), larger catch-up steps (e0 20) and gaze partly carried by
+# the head (stabilisation gain vor 0.85, ehb7 used 0.7)
+HW8_EYE.update(fix_ms=550.0, r_urg=0.25, lead=6, e0=20.0, vor=0.85)
 # round 2 (tjepa-redux n10, 2026-12-15: eye-camera rotation p99 55 / 48 deg/frame, target <= ~30): the eye catches up with
 # the head in steps. Aim = gaze + e0 (1 - exp(-E / e0)) towards the future head (E = remaining yaw error; small errors
 # almost fully, large ones in several steps while the head turns); targets weighted exp(-|yaw - aim| / aim_tau) x
