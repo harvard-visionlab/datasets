@@ -1226,26 +1226,39 @@ def lib(a):
     return _LIB[p]
 
 
+def hw8_poses(house, plan_pos, plan_gf, split, hi, seed, pname, L, N=None, plan_dir=None, pol=None):
+    """hw8 body path + head only (no renderer): route (novel_route if the policy says so) -> hw8.motion. pol overrides
+    POLICIES[pname] (parameter search; rng streams stay those of pname / rng_name). Returns (motion dict, plan_pos,
+    plan_gf); the motion dict gets pos_h / head_h (habitat convention)."""
+    from . import hw8
+    P = POLICIES[pname] if pol is None else pol; rn = P.get("rng_name", pname)
+    N = len(plan_pos) if N is None else N
+    if P.get("novel"):                                                         # novelty-biased route from the plan's start
+        reach = np.load(Path(plan_dir) / "reach.npy")
+        plan_pos, plan_gf = hw8.novel_route(reach, rooms_of(reach, house), plan_pos[0], walk_rng(split, hi, seed, rn + ":route"),
+                                            **P.get("route_kw", {}))
+    objs = np.array([[o["position"]["x"], o["position"]["z"], o["position"]["y"]] for o in house.get("objects", [])], float).reshape(-1, 3)
+    m = hw8.motion(P["hw8"], plan_pos, plan_gf, N, L, walk_rng(split, hi, seed, rn + ":motion"),
+                   rooms_of(plan_pos, house), objs, rooms_of(objs[:, :2], house) if len(objs) else None,
+                   head_wn=P.get("head_wn"), part_wn=P.get("part_wn"), sm=P.get("sm"), **P.get("motion_kw", {}))
+    hb = np.array([thor.to_habitat(x, zz, q) for (x, zz), q in zip(m["pos_u"], m["head_yaw_deg"])])
+    m["pos_h"], m["head_h"] = hb[:, :2], hb[:, 2]
+    return m, plan_pos, plan_gf
+
+
 def run_hw8(c, cam_id, house, plan_pos, plan_gf, split, hi, seed, pname, L, N=None, plan_dir=None, head_frames=False):
     """hw8 walk: re-timed body path + head from hw8.motion (its own rng stream), then the eye under POLICIES[pname].
     Stored besides run_walk's arrays: pos_h / head_h (habitat convention, recomputed from the re-timed path and head
     yaw), body_h (travel), travel_deg, state, s_m (route arc length), lib_src (hw8r: library frame per frame), plan
     goal_frames remapped (goal_frames, N = not reached)."""
-    from . import hw8
     N = len(plan_pos) if N is None else N
-    if POLICIES[pname].get("novel"):                                           # novelty-biased route from the plan's start
-        reach = np.load(Path(plan_dir) / "reach.npy")
-        plan_pos, plan_gf = hw8.novel_route(reach, rooms_of(reach, house), plan_pos[0], walk_rng(split, hi, seed, POLICIES[pname].get("rng_name", pname) + ":route"))
-    objs = np.array([[o["position"]["x"], o["position"]["z"], o["position"]["y"]] for o in house.get("objects", [])], float).reshape(-1, 3)
-    m = hw8.motion(POLICIES[pname]["hw8"], plan_pos, plan_gf, N, L, walk_rng(split, hi, seed, POLICIES[pname].get("rng_name", pname) + ":motion"),
-                   rooms_of(plan_pos, house), objs, rooms_of(objs[:, :2], house) if len(objs) else None,
-                   head_wn=POLICIES[pname].get("head_wn"), part_wn=POLICIES[pname].get("part_wn"), sm=POLICIES[pname].get("sm"))
+    m, plan_pos, plan_gf = hw8_poses(house, plan_pos, plan_gf, split, hi, seed, pname, L, N, plan_dir)
     pos = m["pos_u"]; room = rooms_of(pos, house); goals = plan_pos[plan_gf] if len(plan_gf) else np.zeros((0, 2))
     shot = shooter(c, cam_id, pos)
     arrays, rec = run_walk(shot, pos, np.radians(m["travel_deg"]), goals, m["goal_frames"], room, pname,
                            walk_rng(split, hi, seed, POLICIES[pname].get("rng_name", pname)), head_yaw_deg=m["head_yaw_deg"], head_pitch_deg=m["head_pitch_deg"],
                            state=m["state"])
-    hb = np.array([thor.to_habitat(x, zz, q) for (x, zz), q in zip(pos, m["head_yaw_deg"])])
+    hb = np.c_[m["pos_h"], m["head_h"]]
     bb = np.array([thor.to_habitat(x, zz, q)[2] for (x, zz), q in zip(pos, m["travel_deg"])])
     st = m["state"]; rec.update(dist_m=round(float(m["s"][-1]), 1), pause_share=round(float(np.isin(st, ("pause", "pre_walk")).mean()), 3),
                                 goals_reached=int((m["goal_frames"] < N).sum()))

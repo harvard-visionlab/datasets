@@ -343,14 +343,14 @@ def scaled(lib, k):
     return lib[key]
 
 
-def motion(variant, plan_pos, goal_frames, N, lib, rng, plan_rooms=None, objects=None, obj_rooms=None, speed=SPEED, head_wn=None, head_zeta=1.0, part_wn=None, sm=None):
+def motion(variant, plan_pos, goal_frames, N, lib, rng, plan_rooms=None, objects=None, obj_rooms=None, speed=SPEED, head_wn=None, head_zeta=1.0, part_wn=None, sm=None, tau=0.7):
     """Re-timed body path and head for one walk. variant 'replay' | 'sm'. plan_pos [M, 2] (x_u, z_u); goal_frames
     (plan frame indices, >= 0); plan_rooms [M] room per plan frame; objects [k, 3] (x_u, z_u, y) with obj_rooms [k].
     Returns dict pos_u [N, 2], travel_deg [N], head_yaw_deg [N], head_pitch_deg [N], state [N] (moving / pause /
     pre_walk / start), goal_frames [len(goal_frames)] (first frame at or past each goal, N if not reached), s [N]."""
     R = Route(plan_pos); gf = np.asarray(goal_frames, int); stops = R.s_of(R.s_plan[gf]); lib = scaled(lib, speed)
     if variant == "replay":
-        s, off, hp, src, dh = replay(R, stops, N, lib, rng); pos = R.at(s); ref = travel_ref(pos); hy = complementary(ref, off, dh, tgt_wn=part_wn)
+        s, off, hp, src, dh = replay(R, stops, N, lib, rng); pos = R.at(s); ref = travel_ref(pos); hy = complementary(ref, off, dh, tau=tau, tgt_wn=part_wn)
         paused = np.r_[True, np.diff(s) < STILL * DT]
     else:
         doors = R.s_of(R.s_plan[1:][np.diff(plan_rooms) != 0]) if plan_rooms is not None else np.zeros(0)
