@@ -1,0 +1,283 @@
+"""hw8: human-like locomotion and head motion for the gaze walks (pose only, numpy; no renderer).
+
+Approved by George 2026-12-15 (hw8 proposal). The goalwalks route (plan pos_u, 0.115 m per frame) is kept as the PATH,
+but the walker now moves along it at human speed with stop-and-go and human head motion; the frame count (1000 x 88.5 ms)
+is fixed, so a walk covers about half its route. Two variants share the eye rule in gaze.py:
+
+  hw8r  replay ("motion matching"): every SEG frames (2 s) pick the Nymeria window (walking scenarios, navigation
+        stretches = walking + pauses < 10 s, no long stills) whose upcoming turn profile (route turn 0.75 / 1.5 / 3 m
+        ahead), start state (speed, head offset, head pitch) and stop demand (goal arrival -> a pause starting at the same
+        distance) match the walk; play its speed along the path, head yaw relative to travel and head pitch, with a
+        0.5 s min-jerk cross-fade from the current values.
+  hw8s  state machine fitted to the same data: cruise speed and pause durations drawn from Nymeria, stops at goals (and
+        some room entries, plus rare spontaneous stops), slow-down in sharp turns, gait yaw sway, head movements toward
+        scene targets (objects in the room, the next doorway, the next goal) as min-jerk turns with holds and returns,
+        and the walk-onset reorientation (head turns to the departure direction in the last ~0.8 s of a pause).
+
+Travel direction (both humans and walks): travel_ref = chord over +-5 frames where it spans >= 0.25 m, interpolated in
+angle across stops. Head yaw = travel_ref + offset. Yaw = atan2(dx, dz) of pos_u (Unity, + = right turn); pitch + = down.
+Library: build_library(nymeria_poses dir) -> npz (Nymeria, CC BY-NC 4.0; data not in git, passed as a path).
+"""
+from __future__ import annotations
+
+import math
+from pathlib import Path
+
+import numpy as np
+
+DT = 0.115 / 1.3                    # s per frame (88.5 ms)
+SEG = 23                            # replay segment, frames (~2 s)
+FADE = 6                            # cross-fade, frames (~0.5 s)
+H_AHEAD = 45                        # library look-ahead for turn features, frames (~4 s)
+TURN_D = (0.75, 1.5, 3.0)           # turn-profile distances, m
+STILL = 0.2                         # m/s: below = stopped (shared metric code)
+PAUSE_CAP_S = 5.0                   # library windows with longer pauses are never chosen (no long pauses: George)
+NAV_STATES = ("moving", "slow", "pause")
+
+
+def wrap(a):
+    return (np.asarray(a) + 180.0) % 360.0 - 180.0
+
+
+def mj(x):
+    x = np.clip(x, 0.0, 1.0); return x ** 3 * (10 - 15 * x + 6 * x ** 2)
+
+
+def travel_ref(pos, k=5, min_span=0.25):
+    """Travel direction per frame (deg): chord over +-k frames where it spans >= min_span m, else interpolated (shortest
+    way) between the last direction before and the first after a stop; held at the ends."""
+    n = len(pos); i = np.arange(n); d = pos[np.clip(i + k, 0, n - 1)] - pos[np.clip(i - k, 0, n - 1)]
+    ok = np.hypot(d[:, 0], d[:, 1]) >= min_span
+    if not ok.any():
+        return np.zeros(n)
+    idx = np.nonzero(ok)[0]; u = np.unwrap(np.arctan2(d[idx, 0], d[idx, 1]))
+    return wrap(np.degrees(np.interp(i, idx, u)))
+
+
+def runs(m):
+    m = np.asarray(m, bool); d = np.diff(np.r_[0, m.astype(int), 0]); s = np.nonzero(d == 1)[0]; e = np.nonzero(d == -1)[0]
+    return s, e - s
+
+
+# ---------------------------------------------------------------- library (Nymeria) ----------------------------------
+def build_library(poses_dir, out, min_len=3 * SEG + H_AHEAD):
+    """Concatenate the navigation stretches of every Nymeria recording (nym_export.py npz, 88.5 ms frames)."""
+    cols = {k: [] for k in ("spd", "off", "hp", "paused", "stretch", "rec")}; recs, locs = [], []; sid = 0
+    for f in sorted(Path(poses_dir).glob("*.npz")):
+        z = np.load(f, allow_pickle=True); st = z["state"].astype(str)
+        hy, hp, sp = z["head_yaw_deg"].astype(float), z["head_pitch_deg"].astype(float), z["speed"].astype(float)
+        nav = np.isin(st, NAV_STATES) & np.isfinite(sp) & np.isfinite(hy) & np.isfinite(hp)
+        ref = travel_ref(z["pos_u"].astype(float))
+        s0, ln = runs(nav); ri = len(recs)
+        for s, l in zip(s0, ln):
+            if l < min_len:
+                continue
+            sl = slice(s, s + l); v = np.where(sp[sl] < STILL, 0.0, sp[sl])
+            cols["spd"].append(v); cols["off"].append(wrap(hy[sl] - ref[sl])); cols["hp"].append(hp[sl])
+            cols["paused"].append(v == 0.0); cols["stretch"].append(np.full(l, sid)); cols["rec"].append(np.full(l, ri)); sid += 1
+            refs = ref[sl]; cols.setdefault("ref", []).append(refs)
+        recs.append(f.stem); locs.append(str(z["location"]))
+    L = {k: np.concatenate(v) for k, v in cols.items()}
+    L = dict(spd=L["spd"].astype(np.float32), off=L["off"].astype(np.float32), hp=L["hp"].astype(np.float32),
+             ref=L["ref"].astype(np.float32), paused=L["paused"], stretch=L["stretch"].astype(np.int32), rec=L["rec"].astype(np.int32))
+    L.update(features(L)); L["recs"] = np.array(recs); L["locs"] = np.array(locs)
+    np.savez_compressed(out, **L)
+    return L
+
+
+def features(L):
+    """Per library frame i: valid start, distance in the next SEG frames, ref turn at TURN_D m ahead, distance to the
+    first pause onset within the window (inf: none), longest pause touching the window (s), stats for hw8s."""
+    n = len(L["spd"]); C = np.r_[0.0, np.cumsum(L["spd"][:-1] * DT)]; i = np.arange(n); st = L["stretch"]
+    end = np.minimum(i + H_AHEAD, n - 1); valid = (end < n) & (st[end] == st) & (i + H_AHEAD < n)
+    feat = {"valid": valid, "dseg": (C[np.minimum(i + SEG, n - 1)] - C).astype(np.float32)}
+    for d in TURN_D:
+        j = np.minimum(np.searchsorted(C, C + d - 1e-9), end)
+        feat[f"turn{d}"] = wrap(L["ref"][j] - L["ref"]).astype(np.float32)
+    p = L["paused"]; onset = p & ~np.r_[False, p[:-1]]
+    nxt = np.full(n, n); on_idx = np.nonzero(onset)[0]; k = np.searchsorted(on_idx, i)
+    nxt[k < len(on_idx)] = on_idx[k[k < len(on_idx)]]
+    feat["pdist"] = np.where(nxt < i + SEG, C[np.minimum(nxt, n - 1)] - C, np.inf).astype(np.float32)
+    s0, ln = runs(p); plen = np.zeros(n, np.float32)
+    for s, l in zip(s0, ln):
+        plen[s:s + l] = l * DT
+    # longest pause in [i, i + SEG + FADE): rolling max over a forward window
+    W = SEG + FADE; pm = np.lib.stride_tricks.sliding_window_view(np.r_[plen, np.zeros(W)], W)[:n].max(1)
+    feat["pmax"] = pm.astype(np.float32); feat["valid"] = valid & (pm <= PAUSE_CAP_S)
+    # hw8s fits: cruise speeds (moving bouts' median speed), pause durations (pauses between walking, <= cap)
+    mv = L["spd"] > 0.5; ms, ml = runs(mv); cr = [float(np.median(L["spd"][s:s + l])) for s, l in zip(ms, ml) if l * DT >= 1.0]
+    feat["cruise"] = np.array(cr, np.float32); feat["pause_s"] = (ln * DT)[(ln * DT >= 0.3) & (ln * DT <= PAUSE_CAP_S)].astype(np.float32)
+    feat["hp_moving"] = np.array(np.percentile(L["hp"][mv], [10, 50, 90]), np.float32)
+    feat["hp_paused"] = np.array(np.percentile(L["hp"][p], [10, 50, 90]), np.float32)
+    return feat
+
+
+def load_library(path):
+    z = np.load(path); return {k: z[k] for k in z.files}
+
+
+# ---------------------------------------------------------------- route geometry -------------------------------------
+class Route:
+    """The plan path as a function of arc length s (m)."""
+
+    def __init__(self, pos):
+        self.pos = np.asarray(pos, float); self.s = np.r_[0.0, np.cumsum(np.hypot(*np.diff(self.pos, axis=0).T))]
+        self.end = float(self.s[-1])
+
+    def at(self, s):
+        s = np.clip(s, 0.0, self.end); return np.stack([np.interp(s, self.s, self.pos[:, 0]), np.interp(s, self.s, self.pos[:, 1])], -1)
+
+    def tangent(self, s, d=0.4):
+        """Forward-looking direction at s (deg): towards the point d m further."""
+        s = np.asarray(s, float); a = self.at(np.minimum(s, self.end - d)); b = self.at(np.minimum(s, self.end - d) + d)
+        return np.degrees(np.arctan2(b[..., 0] - a[..., 0], b[..., 1] - a[..., 1]))
+
+    def turns(self, s):
+        return np.array([wrap(self.tangent(s + d) - self.tangent(s)) for d in TURN_D])
+
+
+# ---------------------------------------------------------------- hw8r: replay -----------------------------------------
+W_COST = dict(spd=0.25, off=25.0, hp=10.0, turn=30.0, pause_d=0.4, miss=4.0, spont=2.0, temp=0.3, step=2)
+
+
+def replay(route, stops, N, lib, rng, w=W_COST):
+    """Speed along the route, head offset (deg, re travel) and head pitch per frame from matched Nymeria windows.
+    stops: arc lengths where the walk should pause (goal arrivals). Returns s [N], off [N], hp [N], src [N] (library idx)."""
+    cand = np.nonzero(lib["valid"])[0][::w["step"]]
+    F = {k: lib[k][cand] for k in ("spd", "off", "hp", "dseg", "pdist") + tuple(f"turn{d}" for d in TURN_D)}
+    s = np.zeros(N); off = np.zeros(N); hp = np.zeros(N); src = np.zeros(N, np.int64)
+    pos_s, cur = 0.0, None; t = 0; stops = np.sort(np.asarray(stops, float))
+    while t < N:
+        tr = route.turns(pos_s); c = sum(np.abs(wrap(F[f"turn{d}"] - tr[j])) for j, d in enumerate(TURN_D)) / w["turn"]
+        if cur is not None:
+            c = c + np.abs(F["spd"] - cur[0]) / w["spd"] + np.abs(wrap(F["off"] - cur[1])) / w["off"] + np.abs(F["hp"] - cur[2]) / w["hp"]
+        else:
+            c = c + F["spd"] / w["spd"]                                          # start from standing
+        ahead = stops[stops > pos_s + 0.05]; gd = ahead[0] - pos_s if len(ahead) else np.inf
+        want = gd <= F["dseg"] + 0.3
+        with np.errstate(invalid="ignore"):
+            hit = np.nan_to_num(np.abs(F["pdist"] - gd) / w["pause_d"], nan=np.inf)
+        c = c + np.where(want, np.minimum(hit, w["miss"]), np.where(np.isfinite(F["pdist"]), w["spont"], 0.0))
+        if route.end - pos_s < 0.2:                                              # route done: stand
+            c = c + F["spd"] / w["spd"]
+        p = np.exp(-(c - c.min()) / w["temp"]); i0 = cand[rng.choice(len(cand), p=p / p.sum())]
+        L = min(SEG, N - t); seg = slice(i0, i0 + L)
+        sp, of, hq = lib["spd"][seg].astype(float), lib["off"][seg].astype(float), lib["hp"][seg].astype(float)
+        if cur is not None:                                                      # cross-fade from the current values
+            f = 1.0 - mj((np.arange(L) + 1) / FADE)
+            sp = sp + (cur[0] - sp[0]) * f; of = of + wrap(cur[1] - of[0]) * f; hq = hq + (cur[2] - hq[0]) * f
+        for k in range(L):
+            pos_s = min(pos_s + max(sp[k], 0.0) * DT, route.end); s[t + k] = pos_s; off[t + k] = of[k]; hp[t + k] = hq[k]; src[t + k] = i0 + k
+        cur = (sp[-1], of[-1], hq[-1]); t += L
+    return s, wrap(off), hp, src
+
+
+# ---------------------------------------------------------------- hw8s: state machine ---------------------------------
+SM = dict(acc=0.8, dec=0.9, p_door=0.25, door_pause=0.5, spont_per_m=0.02, turn_slow=0.5, rate_move=26.0, rate_pause=30.0,
+          amp_p50=20.0, amp_sig=0.6, hold_move=0.7, hold_pause=1.4, sway=3.0, sway_hz=0.9, onset_s=0.8,
+          max_move=80.0, max_pause=120.0)
+
+
+def sm_speed(route, stops, doors, N, lib, rng, p=SM):
+    """Stop-and-go speed: cruise per bout from Nymeria, decel to each stop, pause durations from Nymeria."""
+    st = [(float(x), "goal") for x in stops] + [(float(x), "door") for x in doors if rng.random() < p["p_door"]]
+    L, x = route.end, 1.0 / max(p["spont_per_m"], 1e-9)
+    while x < L:
+        st.append((x, "spont")); x += rng.exponential(1.0 / p["spont_per_m"])
+    st = sorted((a, k) for a, k in st if 0.3 < a < L - 0.1)
+    s = np.zeros(N); v = 0.0; pos = 0.0; t = 0; vc = float(rng.choice(lib["cruise"])); pause_left = 0; paused = np.zeros(N, bool)
+    while t < N:
+        if pause_left > 0:
+            s[t] = pos; paused[t] = True; pause_left -= 1; t += 1
+            if pause_left == 0:
+                vc = float(rng.choice(lib["cruise"]))
+            continue
+        nxt = next(((a, k) for a, k in st if a > pos + 1e-6), (L, "end"))
+        th = abs(float(wrap(route.tangent(pos + 1.0) - route.tangent(pos))))
+        vt = min(vc * (1.0 - p["turn_slow"] * min(1.0, th / 90.0)), math.sqrt(2 * p["dec"] * max(nxt[0] - pos, 0.0)))
+        v = min(v + p["acc"] * DT, vt) if vt > v else max(vt, v - 2 * p["dec"] * DT)
+        if nxt[0] - pos <= max(v * DT, 0.02) or v < 0.05 and nxt[0] - pos < 0.1:   # arrived
+            pos = nxt[0]; v = 0.0; s[t] = pos
+            d = float(rng.choice(lib["pause_s"])) * (p["door_pause"] if nxt[1] == "door" else 1.0)
+            pause_left = N if nxt[1] == "end" else max(1, int(round(d / DT)))
+            st = [(a, k) for a, k in st if a > pos + 1e-6]; t += 1; continue
+        pos = min(pos + v * DT, L); s[t] = pos; t += 1
+    return s, paused
+
+
+def sm_head(route, s, paused, targets, lib, rng, p=SM):
+    """Head yaw (deg, world) and pitch for the state machine. targets(t, pos, ref) -> list of (world_yaw, weight)."""
+    N = len(s); pos = route.at(s); ref = travel_ref(pos)
+    # base: travel; in a pause hold the arrival direction, then turn to the departure direction in the last onset_s
+    base = ref.copy(); ps, pl = runs(paused); m = int(round(p["onset_s"] / DT))
+    for a, l in zip(ps, pl):
+        arr = ref[max(a - 6, 0)]; dep = ref[min(a + l + 6, N - 1)]; e = a + l
+        base[a:e] = arr; k0 = max(a, e - m); r = mj((np.arange(k0, e + 1) - k0 + 1) / (e + 1 - k0))
+        base[k0:e + 1] = arr + wrap(dep - arr) * r[: len(base[k0:e + 1])]
+    off = np.zeros(N); t = 0; cur = 0.0; tt = np.arange(N) * DT; ph = rng.uniform(0, 2 * math.pi)
+    while t < N:
+        rate = (p["rate_pause"] if paused[t] else p["rate_move"]) / 60.0
+        gap = max(1, int(round(rng.exponential(1.0 / rate) / DT))); off[t:t + gap] = cur; t += gap
+        if t >= N:
+            break
+        lim = p["max_pause"] if paused[t] else p["max_move"]
+        cands = [(wrap(y - base[t]), wt) for y, wt in targets(t, pos[t], base[t]) if abs(wrap(y - base[t])) <= lim]
+        if cands and rng.random() < 0.8:
+            o = np.array([c[0] for c in cands]); wt = np.array([c[1] for c in cands]) * np.exp(-np.abs(wrap(o - cur)) / 40.0)
+            goal = float(o[rng.choice(len(o), p=wt / wt.sum())])
+        else:
+            goal = float(np.clip(cur + rng.choice([-1, 1]) * rng.lognormal(math.log(p["amp_p50"]), p["amp_sig"]), -lim, lim))
+        A = abs(goal - cur); dur = max(2, int(round((0.25 + A / 120.0) / DT)))
+        r = mj((np.arange(dur) + 1) / dur); seg = cur + (goal - cur) * r; L = min(dur, N - t); off[t:t + L] = seg[:L]; t += L
+        hold = max(1, int(round(rng.gamma(2.0, (p["hold_pause"] if t < N and paused[min(t, N - 1)] else p["hold_move"]) / 2.0) / DT)))
+        L = min(hold, N - t); off[t:t + L] = goal; t += L
+        if t < N and rng.random() < 0.7:                                       # return towards travel
+            back = goal * rng.uniform(0.0, 0.3); dur = max(2, int(round((0.25 + abs(goal - back) / 120.0) / DT)))
+            r = mj((np.arange(dur) + 1) / dur); L = min(dur, N - t); off[t:t + L] = (goal + (back - goal) * r)[:L]; t += L; cur = back
+        else:
+            cur = goal
+    v = np.r_[0.0, np.hypot(*np.diff(pos, axis=0).T) / DT]
+    sway = p["sway"] * np.clip(v / 1.0, 0, 1.2) * np.sin(2 * math.pi * p["sway_hz"] * tt + ph)
+    hy = wrap(base + off + sway)
+    hm, hpz = float(lib["hp_moving"][1]), float(lib["hp_paused"][1])
+    tgt = np.where(paused, hpz, hm); hp = np.zeros(N); hp[0] = tgt[0]; k = 1.0 - math.exp(-DT / 0.4)
+    for t in range(1, N):
+        hp[t] = hp[t - 1] + (tgt[t] - hp[t - 1]) * k
+    return hy, hp
+
+
+# ---------------------------------------------------------------- one walk ---------------------------------------------
+def motion(variant, plan_pos, goal_frames, N, lib, rng, plan_rooms=None, objects=None, obj_rooms=None):
+    """Re-timed body path and head for one walk. variant 'replay' | 'sm'. plan_pos [M, 2] (x_u, z_u); goal_frames
+    (plan frame indices, >= 0); plan_rooms [M] room per plan frame; objects [k, 3] (x_u, z_u, y) with obj_rooms [k].
+    Returns dict pos_u [N, 2], travel_deg [N], head_yaw_deg [N], head_pitch_deg [N], state [N] (moving / pause /
+    pre_walk / start), goal_frames [len(goal_frames)] (first frame at or past each goal, N if not reached), s [N]."""
+    R = Route(plan_pos); gf = np.asarray(goal_frames, int); stops = R.s[gf]
+    if variant == "replay":
+        s, off, hp, src = replay(R, stops, N, lib, rng); pos = R.at(s); ref = travel_ref(pos); hy = wrap(ref + off)
+        paused = np.r_[True, np.diff(s) < STILL * DT]
+    else:
+        doors = R.s[1:][np.diff(plan_rooms) != 0] if plan_rooms is not None else np.zeros(0)
+        s, paused = sm_speed(R, stops, doors, N, lib, rng); pos = R.at(s); ref = travel_ref(pos); src = np.full(N, -1)
+        rooms = None if plan_rooms is None else np.asarray(plan_rooms)[np.clip(np.searchsorted(R.s, s), 0, len(R.s) - 1)]
+
+        def targets(t, p_, b):
+            out = []
+            if objects is not None and len(objects):
+                d = objects[:, :2] - p_; dist = np.hypot(d[:, 0], d[:, 1]); m = (dist > 1.0) & (dist < 6.0)
+                if rooms is not None and obj_rooms is not None:
+                    m &= obj_rooms == rooms[t]
+                out += [(float(np.degrees(math.atan2(a, b_))), 1.0) for a, b_ in d[m]]
+            for x, wt in ((stops[stops > s[t]], 2.0), (doors[doors > s[t]] if len(doors) else doors, 2.0)):
+                if len(x) and x[0] - s[t] < 6.0:
+                    q = R.at(x[0]) - p_
+                    if np.hypot(*q) > 0.5:
+                        out.append((float(np.degrees(math.atan2(q[0], q[1]))), wt))
+            return out
+        hy, hp = sm_head(R, s, paused, targets, lib, rng)
+    state = np.where(paused, "pause", "moving").astype("<U8")
+    mv = ~paused; ms, ml = runs(mv)
+    for a in ms:
+        state[max(0, a - 11):a][paused[max(0, a - 11):a]] = "pre_walk"
+    gfn = np.array([int(np.argmax(s >= x - 1e-6)) if (s >= x - 1e-6).any() else N for x in stops], int)
+    return dict(pos_u=pos, travel_deg=ref, head_yaw_deg=hy, head_pitch_deg=hp, state=state, goal_frames=gfn, s=s, src=src)

@@ -1,0 +1,52 @@
+"""hw8 pose-only motion: synthetic library, both variants run, stay on the route, keep frame count, pause at goals."""
+import numpy as np
+
+from datasets.prep.procthor_routes import hw8
+
+
+def _lib(rng, n=6000):
+    t = np.arange(n) * hw8.DT; walk = (np.sin(t / 1.5) > -0.6)
+    spd = np.where(walk, 1.0 + 0.1 * rng.standard_normal(n), 0.0).clip(0)
+    ref = np.cumsum(rng.normal(0, 1.0, n)); L = dict(spd=spd.astype(np.float32), off=(10 * np.sin(t)).astype(np.float32),
+                                                     hp=np.full(n, 12.0, np.float32), ref=ref.astype(np.float32), paused=spd == 0,
+                                                     stretch=np.zeros(n, np.int32), rec=np.zeros(n, np.int32))
+    L.update(hw8.features(L)); return L
+
+
+def _route():
+    a = np.linspace(0, 115, 1000); return np.stack([a * 0 + np.where(a < 50, 0, a - 50), np.minimum(a, 50)], -1)
+
+
+def test_travel_ref_interpolates_stops():
+    pos = np.r_[np.stack([np.zeros(30), np.arange(30) * 0.1], -1), np.tile([[0, 2.9]], (20, 1)),
+                np.stack([np.arange(1, 31) * 0.1, np.full(30, 2.9)], -1)]
+    r = hw8.travel_ref(pos)
+    assert abs(r[5]) < 1 and abs(r[-5] - 90) < 1 and 0 < r[40] < 90
+
+
+def test_motion_both_variants():
+    rng = np.random.default_rng(0); L = _lib(rng); pos = _route(); gf = np.array([200, 430, 700])
+    objs = np.array([[1.0, 10.0, 0.5], [-2.0, 30.0, 1.0]]); rooms = np.zeros(1000, int)
+    for v in ("replay", "sm"):
+        m = hw8.motion(v, pos, gf, 1000, L, np.random.default_rng(1), rooms, objs, np.zeros(2, int))
+        assert m["pos_u"].shape == (1000, 2) and np.all(np.diff(m["s"]) >= -1e-9)
+        assert m["s"][-1] < 115 and m["s"][-1] > 20                       # about half the route at human speed
+        assert np.isfinite(m["head_yaw_deg"]).all() and np.abs(np.diff(hw8.wrap(m["head_yaw_deg"]))).max() < 45
+        assert (m["state"] == "pause").mean() > 0.02
+        g = m["goal_frames"][0]
+        if g < 1000:                                                      # the first goal: a stop near arrival
+            assert (m["state"][g:g + 25] != "moving").any(), v
+
+
+def test_eye_rule_runs_with_given_head():
+    """gaze.run_walk with a fake renderer (blank segmentation, 5 m depth): hw8 eye stays within its limits."""
+    from datasets.prep.procthor_routes import gaze, thor
+    rng = np.random.default_rng(0); L = _lib(rng); pos = _route(); gf = np.array([200, 430, 700])
+    m = hw8.motion("replay", pos, gf, 300, L, np.random.default_rng(1))
+
+    def shot(t, y, p):
+        return np.zeros((thor.H, thor.W, 3), np.uint8), np.zeros((thor.H, thor.W, 4), np.uint8), np.full((thor.H, thor.W), 5.0, np.float32), {}
+    arr, rec = gaze.run_walk(shot, m["pos_u"], np.radians(m["travel_deg"]), pos[gf], m["goal_frames"], np.zeros(300, int), "hw8r",
+                             np.random.default_rng(2), head_yaw_deg=m["head_yaw_deg"], head_pitch_deg=m["head_pitch_deg"], state=m["state"])
+    assert rec["fixations"] > 20 and np.abs(arr["eye_in_head_deg"][:, 0]).max() <= 25.0 + 1e-6
+    assert np.allclose(arr["head_yaw_deg"], m["head_yaw_deg"])

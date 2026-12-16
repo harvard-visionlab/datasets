@@ -217,6 +217,15 @@ POLICIES["gpt7"] = dict(EHB, fix_ms=400.0, r_urg=0.5, lam=3.0, kappa=30.0, antic
 # per-frame segmentation shares of the eye frame (seg_share [N, 5], float16, rows sum to 1): floor (ids floor* / room*),
 # wall (wall*), door (door*: doors, doorways, frames), furniture (FURNITURE object types), other (everything else: ceiling,
 # windows, wall art, small objects, unlabelled pixels)
+# hw8 (approved by George 2026-12-15; see hw8.py): body moves along the goalwalks route at human speed with stop-and-go,
+# head from hw8.motion (hw8r = Nymeria replay, hw8s = state machine). Shared eye rule = gpt7 targets with the head given:
+# a target must lie within pick_lim deg of where the head will be lead frames later (eye leads head ~0.35 s; large shifts
+# are carried by the head), world fixation (vor 1) until eye-in-head exceeds yaw_lim, urgency (eye-in-future-head /
+# pick_lim)^2; in pauses / before walking objects are favoured (x pause_obj, route x pause_route) and lower (el0_pause).
+HW8_EYE = dict(POLICIES["gpt7"], head_given=True, yaw_lim=25.0, pick_lim=15.0, lead=4, fix_ms=430.0, el_kinds=("object",),
+               el0_pause=25.0, pause_obj=2.0, pause_route=0.3)
+POLICIES["hw8r"] = dict(HW8_EYE, hw8="replay")
+POLICIES["hw8s"] = dict(HW8_EYE, hw8="sm")
 SEG_CLASSES = ("floor", "wall", "door", "furniture", "other")
 FURNITURE = ("bed", "sofa", "armchair", "chair", "diningtable", "coffeetable", "sidetable", "desk", "dresser", "shelvingunit",
              "tvstand", "fridge", "countertop", "cabinet", "drawer", "toilet", "bathtub", "bathtubbasin", "sink", "sinkbasin",
@@ -318,6 +327,14 @@ class Gaze:
         # head = body heading, pitch 0; goalwalks2 (gaze2): the planned head yaw / pitch, frames at 15 Hz
         self.hyaw, self.hpitch, self.dt = np.degrees(psi_u), np.zeros(len(psi_u)), DT_MS
         self.hbase = self.hpitch.copy(); self.hplan = (0.0, 1.0, 0.0, 0.0)       # head pitch offset plan (t0, dur, h0, h1)
+        self.state = None                                                       # hw8: per-frame locomotion state
+
+    def _fut(self, t):
+        """hw8: the head yaw lead frames ahead (where the eye anticipates the head)."""
+        return float(self.hyaw[min(t + self.pol.get("lead", 0), len(self.hyaw) - 1)])
+
+    def _still(self, t):
+        return self.state is not None and str(self.state[t]) in ("pause", "pre_walk")
 
     def head_off(self, ms, plan=None):
         """Gaze-driven head pitch offset (deg, > 0 = down) at time ms under plan (t0, dur, h0, h1): min-jerk h0 -> h1."""
@@ -347,7 +364,7 @@ class Gaze:
         fr = self.pol.get("floor_release")
         if fr and P[1] < 0.3 and math.hypot(P[0] - self.pos[t, 0], P[2] - self.pos[t, 1]) < fr:
             return False
-        return (abs(wrap_deg(yaw - self.hyaw[t])) <= YAW_LIM and PITCH_LIM[0] <= pitch - hp <= PITCH_LIM[1]
+        return (abs(wrap_deg(yaw - self.hyaw[t])) <= self.pol.get("yaw_lim", YAW_LIM) and PITCH_LIM[0] <= pitch - hp <= PITCH_LIM[1]
                 and np.linalg.norm(np.asarray(P) - self.cam(t)) > 0.6)
 
     def visible(self, P, frame):
@@ -778,27 +795,36 @@ class Gaze:
 
     def _ehb_pick(self, t, frame, gy, gp):
         pol = self.pol; cam = self.cam(t); n = len(self.pos)
-        up = self._ahead_yaw(min(t + pol["antic"], n - 1), pol["up_d"])
-        up = self.hyaw[t] if up is None else up; best = []
+        hg = pol.get("head_given"); still = self._still(t)
+        up = self._fut(t) if hg else self._ahead_yaw(min(t + pol["antic"], n - 1), pol["up_d"])
+        up = self.hyaw[t] if up is None else up; best = []; el0 = pol.get("el0_pause", pol.get("el0")) if still else pol.get("el0")
         for oid, P, rel, kind in self._ehb_cands(t, frame):
-            ty, tp = look_at(cam, P); A = math.degrees(math.acos(max(-1.0, min(1.0,
+            ty, tp = look_at(cam, P)
+            if hg and abs(wrap_deg(ty - up)) > pol["pick_lim"]:
+                continue
+            if still:
+                rel *= pol.get("pause_obj", 1.0) if kind == "object" else pol.get("pause_route", 1.0) if kind in ("travel", "path") else 1.0
+            A = math.degrees(math.acos(max(-1.0, min(1.0,
                 math.cos(math.radians(tp)) * math.cos(math.radians(gp)) * math.cos(math.radians(wrap_deg(ty - gy)))
                 + math.sin(math.radians(tp)) * math.sin(math.radians(gp))))))
             if A < 0.5 or not self.ok(t, P):
                 continue
             if kind in pol.get("el_kinds", ()):                                # eye-level prior: elevation near el0 deg down
-                rel *= math.exp(-abs(tp - pol["el0"]) / pol["el_tau"])
+                rel *= math.exp(-abs(tp - el0) / pol["el_tau"])
             best.append((oid, P, rel * math.exp(-abs(wrap_deg(ty - up)) / pol["kappa"]) * math.exp(-A / pol["lam"]), kind, A))
         if best:
             w = np.array([c[2] for c in best]); return best[self.rng.choice(len(best), p=w / w.sum())]
-        h = math.radians(self.hyaw[t]); P = cam + 3.0 * np.array([math.sin(h), 0.0, math.cos(h)]); ty, tp = look_at(cam, P)
+        h = math.radians(up if hg else self.hyaw[t]); q = math.radians(self.hpitch[t]) if hg else 0.0
+        P = cam + 3.0 * np.array([math.sin(h) * math.cos(q), -math.sin(q), math.cos(h) * math.cos(q)]); ty, tp = look_at(cam, P)
         return ("heading", P, 1.0, "heading", math.hypot(wrap_deg(ty - gy), tp - gp))
 
     def direction_ehb(self, t, frame):
         pol = self.pol; cam = self.cam(t); dt_s = self.dt / 1000.0
         # head: first-order follow of blend(path direction head_d ahead, gaze)
-        hd = self._ahead_yaw(t, pol["head_d"])
-        if t == 0:
+        hd = None if pol.get("head_given") else self._ahead_yaw(t, pol["head_d"])
+        if pol.get("head_given"):                                              # hw8: head yaw / pitch given (hw8.motion)
+            pass
+        elif t == 0:
             self.hyaw[0] = hd if hd is not None else self.hyaw[0]
         else:
             goal = hd if hd is not None else self.hyaw[t - 1]
@@ -820,9 +846,11 @@ class Gaze:
         eih = wrap_deg(y - self.hyaw[t]); age = (t - self.fix_t0) * self.dt
         up = self._ahead_yaw(t, pol["up_d"]); dev = abs(wrap_deg(y - up)) if up is not None else 0.0
         fr = pol.get("floor_release"); P0 = self.target
-        lost = abs(eih) > YAW_LIM or not (PITCH_LIM[0] <= p - self.hpitch[t] <= PITCH_LIM[1])
+        lost = abs(eih) > pol.get("yaw_lim", YAW_LIM) or not (PITCH_LIM[0] <= p - self.hpitch[t] <= PITCH_LIM[1])
         passed = np.linalg.norm(P0 - cam) < 0.6 or (fr and P0[1] < 0.3 and math.hypot(P0[0] - cam[0], P0[2] - cam[2]) < fr)
         ue, ud = (eih / 20.0) ** 2, (dev / 25.0) ** 2; cause = None
+        if pol.get("head_given"):
+            ue, ud = (wrap_deg(y - self._fut(t)) / pol["pick_lim"]) ** 2, 0.0
         if lost:
             cause = "limit"
         elif passed:
@@ -963,10 +991,10 @@ def walk_rng(split, hi, seed, pname):
     return np.random.default_rng([SPLIT_CODE[split], hi, seed, zlib.crc32(pname.encode())])
 
 
-def run_walk(shot, pos, psi, goals, gf, room, pname, rng, head_yaw_deg=None, head_pitch_deg=None, dt_ms=DT_MS):
+def run_walk(shot, pos, psi, goals, gf, room, pname, rng, head_yaw_deg=None, head_pitch_deg=None, dt_ms=DT_MS, state=None):
     """One walk under one policy. shot(t, yaw_deg, pitch_deg) -> (rgb, seg, depth, color_to_id). Head defaults to the
     body heading with pitch 0 (goalwalks); goalwalks2 passes its planned head yaw / pitch and 15 Hz frames."""
-    N = len(pos); g = Gaze(pos, psi, goals, POLICIES[pname], rng, {}); g.room = room; g.goal_t = gf
+    N = len(pos); g = Gaze(pos, psi, goals, POLICIES[pname], rng, {}); g.room = room; g.goal_t = gf; g.state = state
     if head_yaw_deg is not None:
         g.hyaw, g.hpitch, g.dt = np.asarray(head_yaw_deg, float), np.array(head_pitch_deg, float), dt_ms
         g.hbase = g.hpitch.copy()
@@ -1003,7 +1031,7 @@ def run_walk(shot, pos, psi, goals, gf, room, pname, rng, head_yaw_deg=None, hea
                eye_in_head_pitch_pct_10_50_90=[round(float(x), 1) for x in np.percentile(pitch_g - g.hpitch, [10, 50, 90])],
                max_abs_gaze_minus_heading=round(float(np.abs(rel).max()), 1),
                eye_in_head_yaw_p99=round(float(np.percentile(np.abs(rel), 99)), 1),
-               frac_eye_in_head_over_lim=round(float(np.mean(np.abs(rel) > YAW_LIM)), 4),
+               frac_eye_in_head_over_lim=round(float(np.mean(np.abs(rel) > g.pol.get("yaw_lim", YAW_LIM))), 4),
                eye_in_head_pitch_range=[round(float(relp.min()), 1), round(float(relp.max()), 1)],
                pitch_range=[round(float(pitch_g.min()), 1), round(float(pitch_g.max()), 1)], saccade_frames=int(sacc.sum()))
     arrays = dict(eye=eye, pos_u=pos, psi_u=psi, yaw_deg=yaw_g, pitch_deg=pitch_g, eye_in_head_deg=np.stack([rel, relp], -1),
@@ -1092,6 +1120,10 @@ def cmd_render(a) -> int:
             goals = pos[gf] if len(gf) else np.zeros((0, 2))
             room = rooms_of(pos, house); shot = shooter(c, cam_id, pos)
             for pname in pols:
+                if POLICIES[pname].get("hw8"):
+                    arrays, rec, extra = run_hw8(c, cam_id, house, pos, gf, a.split, hi, seed, pname, lib(a))
+                    np.savez_compressed(od / f"seed_{seed}_{pname}.npz", **extra, **arrays)
+                    meta["walks"].append(dict(seed=seed, **rec)); continue
                 arrays, rec = run_walk(shot, pos, psi, goals, gf, room, pname, walk_rng(a.split, hi, seed, pname))
                 np.savez_compressed(od / f"seed_{seed}_{pname}.npz", pos_h=z["pos_h"][j], head_h=z["head_h"][j], **arrays)
                 meta["walks"].append(dict(seed=seed, **rec))
@@ -1099,6 +1131,42 @@ def cmd_render(a) -> int:
         tmp = od / "render.json.tmp"; tmp.write_text(json.dumps(meta, indent=1)); tmp.replace(od / "render.json")
         print(f"house {hi}: {len(z['seeds'])} walks x {len(pols)} policies, {meta['render_s']:.0f}s", flush=True)
     return 0
+
+
+_LIB = {}
+
+
+def lib(a):
+    """The hw8 Nymeria library (hw8.build_library npz; --hw8-lib or $HW8_LIB), loaded once."""
+    import os
+    from . import hw8
+    p = str(getattr(a, "hw8_lib", "") or os.environ.get("HW8_LIB", ""))
+    if p not in _LIB:
+        _LIB[p] = hw8.load_library(p)
+    return _LIB[p]
+
+
+def run_hw8(c, cam_id, house, plan_pos, plan_gf, split, hi, seed, pname, L, N=None):
+    """hw8 walk: re-timed body path + head from hw8.motion (its own rng stream), then the eye under POLICIES[pname].
+    Stored besides run_walk's arrays: pos_h / head_h (habitat convention, recomputed from the re-timed path and head
+    yaw), body_h (travel), travel_deg, state, s_m (route arc length), lib_src (hw8r: library frame per frame), plan
+    goal_frames remapped (goal_frames, N = not reached)."""
+    from . import hw8
+    N = len(plan_pos) if N is None else N
+    objs = np.array([[o["position"]["x"], o["position"]["z"], o["position"]["y"]] for o in house.get("objects", [])], float).reshape(-1, 3)
+    m = hw8.motion(POLICIES[pname]["hw8"], plan_pos, plan_gf, N, L, walk_rng(split, hi, seed, pname + ":motion"),
+                   rooms_of(plan_pos, house), objs, rooms_of(objs[:, :2], house) if len(objs) else None)
+    pos = m["pos_u"]; room = rooms_of(pos, house); goals = plan_pos[plan_gf] if len(plan_gf) else np.zeros((0, 2))
+    shot = shooter(c, cam_id, pos)
+    arrays, rec = run_walk(shot, pos, np.radians(m["travel_deg"]), goals, m["goal_frames"], room, pname,
+                           walk_rng(split, hi, seed, pname), head_yaw_deg=m["head_yaw_deg"], head_pitch_deg=m["head_pitch_deg"],
+                           state=m["state"])
+    hb = np.array([thor.to_habitat(x, zz, q) for (x, zz), q in zip(pos, m["head_yaw_deg"])])
+    bb = np.array([thor.to_habitat(x, zz, q)[2] for (x, zz), q in zip(pos, m["travel_deg"])])
+    st = m["state"]; rec.update(dist_m=round(float(m["s"][-1]), 1), pause_share=round(float(np.isin(st, ("pause", "pre_walk")).mean()), 3),
+                                goals_reached=int((m["goal_frames"] < N).sum()))
+    return arrays, rec, dict(pos_h=hb[:, :2], head_h=hb[:, 2], body_h=bb, travel_deg=m["travel_deg"], state=st, s_m=m["s"],
+                             lib_src=m["src"], goal_frames=m["goal_frames"])
 
 
 GW2_DT_MS = 1000.0 / 15.0           # goalwalks2 frames: 15 Hz
@@ -1242,6 +1310,7 @@ def main(argv=None) -> int:
     ap.add_argument("--seed-index", type=int, default=0)
     ap.add_argument("--frames", type=int, default=240)
     ap.add_argument("--shard", default="")
+    ap.add_argument("--hw8-lib", default="", help="hw8 Nymeria library npz (hw8 policies; or $HW8_LIB)")
     a = ap.parse_args(argv[1:] if render else argv)
     return cmd_render(a) if render else cmd_preview(a)
 
