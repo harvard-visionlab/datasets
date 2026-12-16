@@ -31,7 +31,9 @@ FADE = 6                            # cross-fade, frames (~0.5 s)
 H_AHEAD = 45                        # library look-ahead for turn features, frames (~4 s)
 TURN_D = (0.75, 1.5, 3.0)           # turn-profile distances, m
 STILL = 0.2                         # m/s: below = stopped (shared metric code)
-PAUSE_CAP_S = 5.0                   # library windows with longer pauses are never chosen (no long pauses: George)
+PAUSE_CAP_S = 5.0
+HP_CAP = (-10.0, 25.0)              # head pitch range (deg, + = down): Nymeria people look at their hands (p90 45 deg down
+                                    # in pauses); our walker has none and should not stare at the floor (George, round 4)                   # library windows with longer pauses are never chosen (no long pauses: George)
 NAV_STATES = ("moving", "slow", "pause")
 CAM_H = 1.454                       # eye height of the walks (thor.CAM_H), m
 
@@ -305,7 +307,7 @@ def motion(variant, plan_pos, goal_frames, N, lib, rng, plan_rooms=None, objects
                         out.append((float(np.degrees(math.atan2(q[0], q[1]))), 2.0, float(np.degrees(math.atan2(CAM_H - h, np.hypot(*q))))))
             return out
         hy, hp = sm_head(R, s, paused, targets, lib, rng)
-    state = np.where(paused, "pause", "moving").astype("<U8")
+    hp = np.clip(hp, *HP_CAP); state = np.where(paused, "pause", "moving").astype("<U8")
     mv = ~paused; ms, ml = runs(mv)
     for a in ms:
         state[max(0, a - 11):a][paused[max(0, a - 11):a]] = "pre_walk"

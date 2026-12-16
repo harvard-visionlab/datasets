@@ -222,7 +222,7 @@ POLICIES["gpt7"] = dict(EHB, fix_ms=400.0, r_urg=0.5, lam=3.0, kappa=30.0, antic
 # a target must lie within pick_lim deg of where the head will be lead frames later (eye leads head ~0.35 s; large shifts
 # are carried by the head), world fixation (vor 1) until eye-in-head exceeds yaw_lim, urgency (eye-in-future-head /
 # pick_lim)^2; in pauses / before walking objects are favoured (x pause_obj, route x pause_route) and lower (el0_pause).
-HW8_EYE = dict(POLICIES["gpt7"], head_given=True, yaw_lim=25.0, pick_lim=15.0, lead=4, fix_ms=430.0, el_kinds=("object",),
+HW8_EYE = dict(POLICIES["gpt7"], head_given=True, yaw_lim=25.0, pick_lim=15.0, lead=4, fix_ms=430.0, el_kinds=("object", "scene"), w_scene=0.15,
                el0_pause=25.0, pause_obj=2.0, pause_route=0.3)
 POLICIES["hw8r"] = dict(HW8_EYE, hw8="replay")
 POLICIES["hw8s"] = dict(HW8_EYE, hw8="sm")
@@ -814,6 +814,8 @@ class Gaze:
             best.append((oid, P, rel * math.exp(-abs(wrap_deg(ty - up)) / pol["kappa"]) * math.exp(-A / pol["lam"]), kind, A))
         if best:
             w = np.array([c[2] for c in best]); return best[self.rng.choice(len(best), p=w / w.sum())]
+        if hg:                                                                 # fallback inside the eye range of the head now
+            lim = 0.8 * pol["yaw_lim"]; up = self.hyaw[t] + float(np.clip(wrap_deg(up - self.hyaw[t]), -lim, lim))
         h = math.radians(up if hg else self.hyaw[t]); q = math.radians(self.hpitch[t]) if hg else 0.0
         P = cam + 3.0 * np.array([math.sin(h) * math.cos(q), -math.sin(q), math.cos(h) * math.cos(q)]); ty, tp = look_at(cam, P)
         return ("heading", P, 1.0, "heading", math.hypot(wrap_deg(ty - gy), tp - gp))
@@ -835,7 +837,11 @@ class Gaze:
                 self.hpitch[t] = self.hpitch[t - 1] + (pol["head_pitch_gain"] * self.gp_hist[li] - self.hpitch[t - 1]) * kh
         if frame is None:                                                      # start: the path 3 m ahead (travel height)
             k = min(int(np.searchsorted(self.s, self.s[t] + 3.0)), len(self.pos) - 1)
-            P = np.array([self.pos[k, 0], 1.0, self.pos[k, 1]]); y, p = look_at(cam, P)
+            P = np.array([self.pos[k, 0], 1.0, self.pos[k, 1]])
+            if pol.get("head_given"):                                          # hw8: 3 m along the head
+                h, q = math.radians(self.hyaw[t]), math.radians(self.hpitch[t])
+                P = cam + 3.0 * np.array([math.sin(h) * math.cos(q), -math.sin(q), math.cos(h) * math.cos(q)])
+            y, p = look_at(cam, P)
             self.target, self.tid, self.kind = P, "start", "travel"; self.fix_t0 = t
             self.anchor = (y, p, y, p, self.hyaw[t]); self.fdur = self.rng.gamma(4.0, pol["fix_ms"] / 4.0)
             self.log.append(dict(t=t, id="start", kind="travel", amp_deg=0.0, P=[round(float(x), 3) for x in P], cause="start", a_near=None))
