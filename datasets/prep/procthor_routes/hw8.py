@@ -343,7 +343,7 @@ def scaled(lib, k):
     return lib[key]
 
 
-def motion(variant, plan_pos, goal_frames, N, lib, rng, plan_rooms=None, objects=None, obj_rooms=None, speed=SPEED, head_wn=None, head_zeta=1.0, part_wn=None):
+def motion(variant, plan_pos, goal_frames, N, lib, rng, plan_rooms=None, objects=None, obj_rooms=None, speed=SPEED, head_wn=None, head_zeta=1.0, part_wn=None, sm=None):
     """Re-timed body path and head for one walk. variant 'replay' | 'sm'. plan_pos [M, 2] (x_u, z_u); goal_frames
     (plan frame indices, >= 0); plan_rooms [M] room per plan frame; objects [k, 3] (x_u, z_u, y) with obj_rooms [k].
     Returns dict pos_u [N, 2], travel_deg [N], head_yaw_deg [N], head_pitch_deg [N], state [N] (moving / pause /
@@ -373,7 +373,7 @@ def motion(variant, plan_pos, goal_frames, N, lib, rng, plan_rooms=None, objects
                         out.append((float(np.degrees(math.atan2(q[0], q[1]))), 2.0, float(np.degrees(math.atan2(CAM_H - h, np.hypot(*q))))))
             return out
         ps_, _ = runs(paused); entries = np.nonzero(np.diff(rooms) != 0)[0] + 1 if rooms is not None else []
-        hy, hp = sm_head(R, s, paused, targets, lib, rng, p=dict(SM, base_wn=part_wn), events=list(ps_) + list(entries))
+        hy, hp = sm_head(R, s, paused, targets, lib, rng, p=dict(SM, base_wn=part_wn, **(sm or {})), events=list(ps_) + list(entries))
     if head_wn:                                                                # head inertia (second-order)
         hy = wrap(inertia(np.degrees(np.unwrap(np.radians(hy))), head_wn, head_zeta))
         hp = inertia(np.asarray(hp, float), head_wn, head_zeta)
