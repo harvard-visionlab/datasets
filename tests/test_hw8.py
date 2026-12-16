@@ -48,5 +48,5 @@ def test_eye_rule_runs_with_given_head():
         return np.zeros((thor.H, thor.W, 3), np.uint8), np.zeros((thor.H, thor.W, 4), np.uint8), np.full((thor.H, thor.W), 5.0, np.float32), {}
     arr, rec = gaze.run_walk(shot, m["pos_u"], np.radians(m["travel_deg"]), pos[gf], m["goal_frames"], np.zeros(300, int), "hw8r",
                              np.random.default_rng(2), head_yaw_deg=m["head_yaw_deg"], head_pitch_deg=m["head_pitch_deg"], state=m["state"])
-    assert rec["fixations"] > 20 and np.abs(arr["eye_in_head_deg"][:, 0]).max() <= 25.0 + 1e-6
+    assert rec["fixations"] > 20 and np.abs(arr["eye_in_head_deg"][:, 0]).max() <= gaze.POLICIES["hw8r"]["yaw_lim"] + 1e-6
     assert np.allclose(arr["head_yaw_deg"], m["head_yaw_deg"])
