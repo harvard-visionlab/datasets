@@ -318,6 +318,12 @@ POLICIES["hw8i2"] = dict(POLICIES["hw8i1"], w_floor=0.3)                        
 # catch-up saccade goes to the movement's end point like the onset saccade (multi-frame shifts keep the per-frame step)
 POLICIES["hw8j1"] = dict(POLICIES["hw8i1"], w_floor=2.0, stair_full=True)
 POLICIES["hw8j2"] = dict(POLICIES["hw8j1"], stair_eih=10.0)                                      # catch up a little earlier
+# batch 7 (batch 6: fit 1.40-1.42, > 30 deg share fixed; left: 20-25 deg shifts +3-4, gain on > 60 deg turns -3 to -4):
+# the onset / catch-up goal was limited to the eye range around the head NOW, so long turns were cut into ~25 deg pieces.
+# land_range: the range applies around the head where the gaze lands (the head keeps turning during the shift; arrival
+# frame from the min-jerk shift duration at shift_dps)
+POLICIES["hw8k1"] = dict(POLICIES["hw8j2"], land_range=True)
+POLICIES["hw8k2"] = dict(POLICIES["hw8k1"], w_floor=1.0)                                         # eye-cam predictability watch
 # round 3 (George 2026-12-15): novel=True: the route is hw8.novel_route (novelty-biased goals on the plan's reachable grid,
 # from the plan's start point) instead of the goalwalks route; walking speed x hw8.SPEED (1.5)
 SEG_CLASSES = ("floor", "wall", "door", "furniture", "other")
@@ -981,6 +987,12 @@ class Gaze:
                     k += 1
                 lim = 0.8 * pol["yaw_lim"]; dH = wrap_deg(hy[k] - hy[t]) * (1.0 + pol.get("onset_over", 0.0))
                 self.onset_goal = hy[t] + float(np.clip(dH, -lim, lim))
+                if pol.get("land_range") and pol.get("shift_dps"):              # eye range where the gaze lands, not now
+                    vf = pol["shift_dps"] * dt_s; c = t
+                    for _ in range(3):                                         # arrival frame <-> amplitude (converges fast)
+                        g = hy[c] + float(np.clip(wrap_deg(hy[t] + dH - hy[c]), -lim, lim))
+                        c = min(t + int(math.ceil(1.875 * abs(wrap_deg(g - y)) / vf)), n - 1)
+                    self.onset_goal = hy[c] + float(np.clip(wrap_deg(hy[t] + dH - hy[c]), -lim, lim))
                 self.onset_pending = True; self.onset_step = bool(catch and not pol.get("stair_full")) or bool(pol.get("onset_step"))
             self.turn_dir = sd
             if self.onset_pending and (not sd or wrap_deg(self.onset_goal - y) * sd < pol["onset_min"]):
