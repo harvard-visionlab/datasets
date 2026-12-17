@@ -302,6 +302,11 @@ POLICIES["hw8f2"] = dict(POLICIES["hw8e2"], w_floor=3.0, floor_mode=3.3, floor_s
 # batch 3 (batch 2: gaze pitch p50 z still -2.3; 15-20 deg shifts +5, likely the staircase's saturating e0 steps):
 POLICIES["hw8g1"] = dict(POLICIES["hw8e2"], w_floor=2.0, floor_mode=2.5, floor_sig=0.5)          # nearer floor (~30 deg down)
 POLICIES["hw8g2"] = dict(POLICIES["hw8g1"], stair=False)                                         # + no staircase steps
+# batch 4 (batch 3: walking gaze pitch p50 11 deg vs people 26: the amplitude prior exp(-A / lam) includes pitch, and
+# objects / surfaces are pulled to el0 = 5 deg down, so a gaze resting near the horizon never takes the floor). People's
+# walking gaze rests ~15 deg below the head: object / surface elevation prior el0 near people's walking gaze; no lead.
+POLICIES["hw8h1"] = dict(POLICIES["hw8e1"], w_floor=1.0, floor_mode=3.3, floor_sig=0.5, el0=20.0)
+POLICIES["hw8h2"] = dict(POLICIES["hw8h1"], el0=26.0, w_floor=2.0)
 # round 3 (George 2026-12-15): novel=True: the route is hw8.novel_route (novelty-biased goals on the plan's reachable grid,
 # from the plan's start point) instead of the goalwalks route; walking speed x hw8.SPEED (1.5)
 SEG_CLASSES = ("floor", "wall", "door", "furniture", "other")
