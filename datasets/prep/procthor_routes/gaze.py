@@ -279,6 +279,12 @@ POLICIES["hw8s1"] = dict(POLICIES["hw8s0"], head_wn=1 / 0.057750834846605974, pa
     rate_move=51.162987686376866, rate_pause=33.92175200036992, amp_p50=36.94419799661902, amp_sig=0.7666850099380473, hold_move=0.2,
     hold_pause=1.4624982334153889, dur0=0.18477934104857308, dur_k=174.77361275331089, p_return=0.35957981864070404,
     back_max=0.3257618058512687, sway=4.56759123126906, cv_sd=0.08578225760237686, cv_tau=2.4459567541584604))
+# round-6 rule search (rules 1-5, v4 ref, 2026-12-17; pending George): best fit per variant (search timed out, not re-scored)
+POLICIES["hw8r6"] = dict(POLICIES["hw8r0"], head_wn=1 / 0.057, part_wn=1 / 0.076, motion_kw=dict(
+    route_smooth=0.656, pauses=True, recenter=dict(thresh=33.667, gain=0.4, dur0=0.299, dur_k=145.065),
+    gait=dict(amp=0.044, stride=1.584, side_per_min=2.023, side_m=0.067)))
+POLICIES["hw8s6"] = dict(POLICIES["hw8s1"], sm=dict(POLICIES["hw8s1"]["sm"], p_fast=0.2, fast_k=3.0), motion_kw=dict(
+    route_smooth=0.3, gait=dict(amp=0.02, stride=1.3, side_per_min=0.5, side_m=0.12)))
 # round 3 (George 2026-12-15): novel=True: the route is hw8.novel_route (novelty-biased goals on the plan's reachable grid,
 # from the plan's start point) instead of the goalwalks route; walking speed x hw8.SPEED (1.5)
 SEG_CLASSES = ("floor", "wall", "door", "furniture", "other")
