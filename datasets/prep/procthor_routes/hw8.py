@@ -152,13 +152,29 @@ class Route:
 
 
 # ---------------------------------------------------------------- hw8r: replay -----------------------------------------
-W_COST = dict(spd=0.25, off=25.0, hp=10.0, turn=30.0, pause_d=0.4, miss=4.0, spont=2.0, temp=0.3, step=2)
+W_COST = dict(spd=0.25, off=25.0, hp=10.0, turn=30.0, pause_d=0.4, miss=4.0, spont=2.0, temp=0.3, step=2, pause_s=0.3, pause_miss=8.0)
 
 
-def replay(route, stops, N, lib, rng, w=W_COST):
+def pause_left(lib):
+    """Per library frame: seconds of pause left in its pause run (0 when moving)."""
+    if "_pleft" not in lib:
+        p = lib["paused"]; r = np.zeros(len(p), np.float32); s0, ln = runs(p)
+        for a, l in zip(s0, ln):
+            r[a:a + l] = (l - np.arange(l)) * DT
+        lib["_pleft"] = r
+    return lib["_pleft"]
+
+
+def replay(route, stops, N, lib, rng, w=W_COST, pauses=False):
     """Speed along the route, head offset (deg, re travel) and head pitch per frame from matched Nymeria windows.
-    stops: arc lengths where the walk should pause (goal arrivals). Returns s [N], off [N], hp [N], src [N] (library idx)."""
+    stops: arc lengths where the walk should pause (goal arrivals). Returns s [N], off [N], hp [N], src [N] (library idx).
+    pauses (George 2026-12-16, rule 3): each pause gets a duration drawn from the Nymeria pause durations (as hw8s); while
+    it lasts, windows that are paused with about the remaining time left are chosen (a segment is cut where the window's
+    pause and the drawn pause disagree), so pause lengths follow people instead of the 2 s segment grid."""
     cand = np.nonzero(lib["valid"])[0][::w["step"]]
+    if pauses:
+        PL = pause_left(lib); Fpl = PL[cand]; Fp = lib["paused"][cand]
+    prem, was_p = 0.0, False
     F = {k: lib[k][cand] for k in ("spd", "off", "hp", "dseg", "pdist") + tuple(f"turn{d}" for d in TURN_D)}
     s = np.zeros(N); off = np.zeros(N); hp = np.zeros(N); src = np.zeros(N, np.int64); dh = np.zeros(N)
     hw = lib["ref"].astype(float) + lib["off"].astype(float)
@@ -176,6 +192,8 @@ def replay(route, stops, N, lib, rng, w=W_COST):
         c = c + np.where(want, np.minimum(hit, w["miss"]), np.where(np.isfinite(F["pdist"]), w["spont"], 0.0))
         if route.end - pos_s < 0.2:                                              # route done: stand
             c = c + F["spd"] / w["spd"]
+        elif pauses and was_p:                                                   # in a pause: keep the drawn duration
+            c = c + np.where(Fp, np.minimum(np.abs(Fpl - prem) / w["pause_s"], w["pause_miss"]), 0.0 if prem <= DT else w["pause_miss"])
         p = np.exp(-(c - c.min()) / w["temp"]); i0 = cand[rng.choice(len(cand), p=p / p.sum())]
         L = min(SEG, N - t); seg = slice(i0, i0 + L)
         sp, of, hq = lib["spd"][seg].astype(float), lib["off"][seg].astype(float), lib["hp"][seg].astype(float)
@@ -183,18 +201,38 @@ def replay(route, stops, N, lib, rng, w=W_COST):
             f = 1.0 - mj((np.arange(L) + 1) / FADE)
             sp = sp + (cur[0] - sp[0]) * f; of = of + wrap(cur[1] - of[0]) * f; hq = hq + (cur[2] - hq[0]) * f
         for k in range(L):
+            if pauses and route.end - pos_s >= 0.2:
+                ip = sp[k] < STILL
+                if ip and not was_p:                                             # pause onset: draw its duration
+                    prem = float(rng.choice(lib["pause_s"]))
+                if k >= 2 and was_p and ip == (prem <= 0.0):                     # window and drawn pause disagree: re-pick
+                    L = k; sp, of, hq = sp[:L], of[:L], hq[:L]; break
             pos_s = min(pos_s + max(sp[k], 0.0) * DT, route.end); s[t + k] = pos_s; off[t + k] = of[k]; hp[t + k] = hq[k]; src[t + k] = i0 + k
             j = i0 + k; dh[t + k] = wrap(hw[j] - hw[j - 1]) if j > 0 and lib["stretch"][j - 1] == lib["stretch"][j] else 0.0
+            if pauses:
+                was_p = sp[k] < STILL; prem = prem - DT if was_p else 0.0
         cur = (sp[-1], of[-1], hq[-1]); t += L
     return s, wrap(off), hp, src, dh
 
 
-def complementary(ref, off, dh, tau=0.7, tgt_wn=None):
+def complementary(ref, off, dh, tau=0.7, tgt_wn=None, recenter=None):
     """Head yaw: the human's own head rotation per frame (dh, world) plus a slow pull (time constant tau s) towards the
-    walk's travel + the human offset, so head kinematics stay human while the head stays anchored to this route."""
+    walk's travel + the human offset, so head kinematics stay human while the head stays anchored to this route.
+    recenter (George 2026-12-16, rule 5) = dict(thresh deg, gain, dur0 s, dur_k deg/s): instead of the continuous pull,
+    when the head is more than thresh off the target a discrete min-jerk head turn removes gain x the error (duration
+    dur0 + A / dur_k, as hw8s head moves); no drift in between."""
     n = len(ref); hy = np.zeros(n); hy[0] = ref[0] + off[0]; k = 1.0 - math.exp(-DT / tau)
     tg = np.degrees(np.unwrap(np.radians(np.asarray(ref, float) + off)))
     tg = inertia(tg, tgt_wn) if tgt_wn else tg                                 # smooth pull target (route kinks, cross-fades)
+    if recenter:
+        rc = dict(dict(thresh=25.0, gain=0.9, dur0=0.25, dur_k=120.0), **recenter); inc = np.zeros(n + 1); busy = 0
+        for t in range(1, n):
+            h = hy[t - 1] + dh[t]; e = float(wrap(tg[t] - h))
+            if t >= busy and abs(e) > rc["thresh"]:
+                A = rc["gain"] * e; d = max(2, int(round((rc["dur0"] + abs(A) / rc["dur_k"]) / DT)))
+                r = mj(np.arange(d + 1) / d); m = min(d, n - t); inc[t:t + m] += np.diff(A * r)[:m]; busy = t + d
+            hy[t] = h + inc[t]
+        return wrap(hy)
     for t in range(1, n):
         h = hy[t - 1] + dh[t]; hy[t] = h + wrap(tg[t] - h) * k
     return wrap(hy)
@@ -216,7 +254,7 @@ def inertia(y, wn, zeta=1.0, sub=4):
 SM = dict(acc=0.8, dec=0.9, p_door=0.25, door_pause=0.5, spont_per_m=0.02, turn_slow=0.5, rate_move=26.0, rate_pause=30.0,
           amp_p50=20.0, amp_sig=0.6, hold_move=0.7, hold_pause=1.4, sway=3.0, sway_hz=0.9, onset_s=0.8,
           max_move=80.0, max_pause=120.0, pitch_gain=0.5, pitch_sd=8.0, p_sweep=0.7, sweep_amp=(40.0, 90.0), sweep_dps=(35.0, 60.0),
-          onset_dps=90.0, dur0=0.25, dur_k=120.0, p_return=0.7, back_max=0.3, cv_sd=0.0, cv_tau=2.0)
+          onset_dps=90.0, dur0=0.25, dur_k=120.0, p_return=0.7, back_max=0.3, cv_sd=0.0, cv_tau=2.0, p_fast=0.0, fast_k=3.0)
 
 
 def sm_speed(route, stops, doors, N, lib, rng, p=SM):
@@ -286,7 +324,8 @@ def sm_head(route, s, paused, targets, lib, rng, p=SM, events=()):
         else:
             goal = float(np.clip(cur + rng.choice([-1, 1]) * rng.lognormal(math.log(p["amp_p50"]), p["amp_sig"]), -lim, lim))
             pgoal = float(rng.normal(0.0, p["pitch_sd"]))
-        A = abs(goal - cur); dur = max(2, int(round((p["dur0"] + A / p["dur_k"]) / DT)))
+        A = abs(goal - cur); dk = p["fast_k"] if p["p_fast"] > 0 and rng.random() < p["p_fast"] else 1.0   # rule 4: fast shifts
+        dur = max(2, int(round((p["dur0"] + A / p["dur_k"]) / dk / DT)))
         r = mj((np.arange(dur) + 1) / dur); seg = cur + (goal - cur) * r; L = min(dur, N - t); off[t:t + L] = seg[:L]
         poff[t:t + L] = (pcur + (pgoal - pcur) * r)[:L]; t += L
         hold = max(1, int(round(rng.gamma(2.0, (p["hold_pause"] if t < N and paused[min(t, N - 1)] else p["hold_move"]) / 2.0) / DT)))
@@ -345,14 +384,41 @@ def scaled(lib, k):
     return lib[key]
 
 
-def motion(variant, plan_pos, goal_frames, N, lib, rng, plan_rooms=None, objects=None, obj_rooms=None, speed=SPEED, head_wn=None, head_zeta=1.0, part_wn=None, sm=None, tau=0.7):
+GAIT = dict(amp=0.02, stride=1.3, v_full=1.0, side_per_min=0.0, side_m=0.12, side_s=0.6, side_hold=(0.5, 2.0))
+
+
+def gait_sway(pos, ref, s, rng, g):
+    """Rule 1 (George 2026-12-16): head/camera lateral sway, phase-locked to distance walked (one cycle per stride, as
+    the head shifts over the stance foot), amp m at full speed (scaled by speed), plus rare side-steps (side_per_min while
+    moving: a min-jerk lateral shift of side_m over side_s, held side_hold s, and back). The route heading and travel_ref
+    are not changed (computed from the unswayed path). Returns the lateral offset per frame (m, + = right of travel)."""
+    g = dict(GAIT, **g); N = len(s); v = np.r_[0.0, np.diff(s) / DT]
+    v = np.convolve(np.pad(v, 3, mode="edge"), np.ones(7) / 7, "valid")
+    lat = g["amp"] * np.clip(v / g["v_full"], 0, 1) * np.sin(2 * math.pi * s / g["stride"] + rng.uniform(0, 2 * math.pi))
+    if g["side_per_min"] > 0:
+        t = int(rng.exponential(60.0 / g["side_per_min"]) / DT)
+        while t < N:
+            if v[t] > STILL:
+                d = max(2, int(round(g["side_s"] / DT))); hd = int(round(rng.uniform(*g["side_hold"]) / DT)); A = rng.choice([-1, 1]) * g["side_m"]
+                prof = np.r_[mj((np.arange(d) + 1) / d), np.ones(hd), 1 - mj((np.arange(d) + 1) / d)] * A
+                m = min(len(prof), N - t); lat[t:t + m] += prof[:m]; t += len(prof)
+            t += max(1, int(rng.exponential(60.0 / g["side_per_min"]) / DT))
+    r = np.radians(ref); return lat, np.stack([np.cos(r), -np.sin(r)], -1)    # right of yaw atan2(dx, dz): (cos, -sin)
+
+
+def motion(variant, plan_pos, goal_frames, N, lib, rng, plan_rooms=None, objects=None, obj_rooms=None, speed=SPEED, head_wn=None, head_zeta=1.0, part_wn=None, sm=None, tau=0.7,
+           route_smooth=0.3, pauses=False, recenter=None, gait=None):
     """Re-timed body path and head for one walk. variant 'replay' | 'sm'. plan_pos [M, 2] (x_u, z_u); goal_frames
     (plan frame indices, >= 0); plan_rooms [M] room per plan frame; objects [k, 3] (x_u, z_u, y) with obj_rooms [k].
     Returns dict pos_u [N, 2], travel_deg [N], head_yaw_deg [N], head_pitch_deg [N], state [N] (moving / pause /
-    pre_walk / start), goal_frames [len(goal_frames)] (first frame at or past each goal, N if not reached), s [N]."""
-    R = Route(plan_pos); gf = np.asarray(goal_frames, int); stops = R.s_of(R.s_plan[gf]); lib = scaled(lib, speed)
+    pre_walk / start), goal_frames [len(goal_frames)] (first frame at or past each goal, N if not reached), s [N].
+    Rule options (George 2026-12-16, off by default): route_smooth (m, corner cutting; rule 2), pauses (replay pause
+    durations; rule 3), recenter (replay discrete re-centering; rule 5), gait (dict, head/camera sway; rule 1); hw8s fast
+    head shifts via sm p_fast / fast_k (rule 4)."""
+    R = Route(plan_pos, smooth=route_smooth); gf = np.asarray(goal_frames, int); stops = R.s_of(R.s_plan[gf]); lib = scaled(lib, speed)
     if variant == "replay":
-        s, off, hp, src, dh = replay(R, stops, N, lib, rng); pos = R.at(s); ref = travel_ref(pos); hy = complementary(ref, off, dh, tau=tau, tgt_wn=part_wn)
+        s, off, hp, src, dh = replay(R, stops, N, lib, rng, pauses=pauses); pos = R.at(s); ref = travel_ref(pos)
+        hy = complementary(ref, off, dh, tau=tau, tgt_wn=part_wn, recenter=recenter)
         paused = np.r_[True, np.diff(s) < STILL * DT]
     else:
         doors = R.s_of(R.s_plan[1:][np.diff(plan_rooms) != 0]) if plan_rooms is not None else np.zeros(0)
@@ -384,4 +450,6 @@ def motion(variant, plan_pos, goal_frames, N, lib, rng, plan_rooms=None, objects
     for a in ms:
         state[max(0, a - 11):a][paused[max(0, a - 11):a]] = "pre_walk"
     gfn = np.array([int(np.argmax(s >= x - 1e-6)) if (s >= x - 1e-6).any() else N for x in stops], int)
+    if gait is not None:                                                       # rule 1: sway the head/camera position only
+        lat, nrm = gait_sway(pos, ref, s, rng, gait); pos = pos + lat[:, None] * nrm
     return dict(pos_u=pos, travel_deg=ref, head_yaw_deg=hy, head_pitch_deg=hp, state=state, goal_frames=gfn, s=s, src=src)
