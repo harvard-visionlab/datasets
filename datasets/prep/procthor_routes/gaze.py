@@ -312,6 +312,7 @@ POLICIES["hw8h2"] = dict(POLICIES["hw8h1"], el0=26.0, w_floor=2.0)
 # 5 % quantiles, outermost 2.5 % clipped to p5 / p95
 EIH_PITCH_Q = (-2.1, -2.1, 1.7, 4.2, 6.2, 7.9, 9.4, 10.8, 12.2, 13.6, 15.0, 16.4, 17.9, 19.5, 21.2, 23.0, 25.1, 27.4, 30.3, 34.4, 34.4)
 POLICIES["hw8i1"] = dict(POLICIES["hw8h1"], el0=None, el_eih=EIH_PITCH_Q)
+POLICIES["hw8i2"] = dict(POLICIES["hw8i1"], w_floor=0.3)                                         # less floor (seen_any)
 # round 3 (George 2026-12-15): novel=True: the route is hw8.novel_route (novelty-biased goals on the plan's reachable grid,
 # from the plan's start point) instead of the goalwalks route; walking speed x hw8.SPEED (1.5)
 SEG_CLASSES = ("floor", "wall", "door", "furniture", "other")
