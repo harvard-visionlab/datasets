@@ -307,6 +307,11 @@ POLICIES["hw8g2"] = dict(POLICIES["hw8g1"], stair=False)                        
 # walking gaze rests ~15 deg below the head: object / surface elevation prior el0 near people's walking gaze; no lead.
 POLICIES["hw8h1"] = dict(POLICIES["hw8e1"], w_floor=1.0, floor_mode=3.3, floor_sig=0.5, el0=20.0)
 POLICIES["hw8h2"] = dict(POLICIES["hw8h1"], el0=26.0, w_floor=2.0)
+# batch 5 candidate (tjepa-redux): the walking elevation prior relative to the head, drawn per pick from people's
+# per-frame eye-in-head pitch on walking frames (Nymeria, chord speed > 0.2 m/s, 1.6 M frames; + = down; p50 15.0, sd 11):
+# 5 % quantiles, outermost 2.5 % clipped to p5 / p95
+EIH_PITCH_Q = (-2.1, -2.1, 1.7, 4.2, 6.2, 7.9, 9.4, 10.8, 12.2, 13.6, 15.0, 16.4, 17.9, 19.5, 21.2, 23.0, 25.1, 27.4, 30.3, 34.4, 34.4)
+POLICIES["hw8i1"] = dict(POLICIES["hw8h1"], el0=None, el_eih=EIH_PITCH_Q)
 # round 3 (George 2026-12-15): novel=True: the route is hw8.novel_route (novelty-biased goals on the plan's reachable grid,
 # from the plan's start point) instead of the goalwalks route; walking speed x hw8.SPEED (1.5)
 SEG_CLASSES = ("floor", "wall", "door", "furniture", "other")
@@ -883,6 +888,8 @@ class Gaze:
         hg = pol.get("head_given"); still = self._still(t)
         up = self._fut(t) if hg else self._ahead_yaw(min(t + pol["antic"], n - 1), pol["up_d"])
         up = self.hyaw[t] if up is None else up; best = []; el0 = pol.get("el0_pause", pol.get("el0")) if still else pol.get("el0")
+        if pol.get("el_eih") and not still:                                    # walking: rest below the head by a draw from people
+            q = pol["el_eih"]; el0 = self.hpitch[t] + float(np.interp(self.rng.random(), np.linspace(0, 1, len(q)), q))
         if hg:                   # aim: a saturating step from the gaze towards the future head (within the eye range now)
             lim = 0.8 * pol["yaw_lim"]; up = self.hyaw[t] + float(np.clip(wrap_deg(up - self.hyaw[t]), -lim, lim))
             E = wrap_deg(up - gy); aim = gy + math.copysign(pol["e0"] * (1.0 - math.exp(-abs(E) / pol["e0"])), E)
