@@ -285,6 +285,14 @@ POLICIES["hw8r6"] = dict(POLICIES["hw8r0"], head_wn=1 / 0.057, part_wn=1 / 0.076
     gait=dict(amp=0.044, stride=1.584, side_per_min=2.023, side_m=0.067)))
 POLICIES["hw8s6"] = dict(POLICIES["hw8s1"], sm=dict(POLICIES["hw8s1"]["sm"], p_fast=0.2, fast_k=3.0), motion_kw=dict(
     route_smooth=0.3, gait=dict(amp=0.02, stride=1.3, side_per_min=0.5, side_m=0.12)))
+# eye stage (George 2026-12-17; tjepa-redux): people's large gaze shifts (28.5 % > 30 deg) come with a head turn and take
+# several frames at 11.3 Hz. shift_dps: peak gaze speed of a shift (people's combined eye-head shifts ~300 deg/s); a shift
+# whose largest per-frame step (min-jerk profile) would exceed it is spread over more frames, so option A's full onset
+# jumps (human-like yoking) no longer need B's partial steps. onset_over: the onset saccade lands beyond the head's end
+# point by that fraction of the head movement (people's gaze/head gain p50 1.1). Batch on the round-6 replay head:
+POLICIES["hw8e1"] = dict(POLICIES["hw8r6"], onset_step=False, shift_dps=300.0)                   # A + multi-frame shifts
+POLICIES["hw8e2"] = dict(POLICIES["hw8e1"], onset_over=0.15)                                     # + gaze leads the head
+POLICIES["hw8e3"] = dict(POLICIES["hw8r6"], shift_dps=300.0)                                     # B + multi-frame shifts
 # round 3 (George 2026-12-15): novel=True: the route is hw8.novel_route (novelty-biased goals on the plan's reachable grid,
 # from the plan's start point) instead of the goalwalks route; walking speed x hw8.SPEED (1.5)
 SEG_CLASSES = ("floor", "wall", "door", "furniture", "other")
@@ -916,6 +924,12 @@ class Gaze:
             self.log.append(dict(t=t, id="start", kind="travel", amp_deg=0.0, P=[round(float(x), 3) for x in P], cause="start", a_near=None))
             self.gy_prev = y; self.gy_hist = [y]; self.gp_hist = [p]; self.turn_dir, self.onset_pending, self.onset_goal, self.onset_step = 0, False, None, False
             return y, p, False
+        if getattr(self, "transit", None) is not None:                          # multi-frame gaze shift in progress
+            tr = self.transit; tr["k"] += 1; ly, lp = look_at(cam, self.target); f = min_jerk(min(1.0, tr["k"] / tr["d"]))
+            y = tr["y0"] + f * wrap_deg(ly - tr["y0"]); p = tr["p0"] + f * (lp - tr["p0"])
+            if tr["k"] >= tr["d"]:
+                self.transit = None; self.fix_t0 = t; self.anchor = (ly, lp, ly, lp, self.hyaw[t])
+            self.gy_prev = y; return y, float(np.clip(p, self.hpitch[t] + PITCH_LIM[0], self.hpitch[t] + PITCH_LIM[1])), True
         # gaze holds the target with stabilisation gain vor; the rest is carried by the head
         ly, lp = look_at(cam, self.target); fy, fp, fyl, fpl, fh = self.anchor; v = pol["vor"]
         y = fy + v * wrap_deg(ly - fyl) + (1.0 - v) * wrap_deg(self.hyaw[t] - fh); p = fp + v * (lp - fpl)
@@ -936,7 +950,8 @@ class Gaze:
                 k = t
                 while k + 1 < n and k - t < pol["onset_look"] and wrap_deg(hy[k + 1] - hy[k]) * sd / dt_s >= 0.5 * pol["onset_dps"]:
                     k += 1
-                lim = 0.8 * pol["yaw_lim"]; self.onset_goal = hy[t] + float(np.clip(wrap_deg(hy[k] - hy[t]), -lim, lim))
+                lim = 0.8 * pol["yaw_lim"]; dH = wrap_deg(hy[k] - hy[t]) * (1.0 + pol.get("onset_over", 0.0))
+                self.onset_goal = hy[t] + float(np.clip(dH, -lim, lim))
                 self.onset_pending = True; self.onset_step = bool(catch) or bool(pol.get("onset_step"))
             self.turn_dir = sd
             if self.onset_pending and (not sd or wrap_deg(self.onset_goal - y) * sd < pol["onset_min"]):
@@ -960,9 +975,16 @@ class Gaze:
         if kind == "heading" and cause not in ("limit", "passed", "onset"):   # nothing eligible: keep fixating
             self.fdur = age + self.rng.gamma(4.0, pol["fix_ms"] / 4.0)
             self.gy_prev = y; return y, float(np.clip(p, self.hpitch[t] + PITCH_LIM[0], self.hpitch[t] + PITCH_LIM[1])), False
-        y, p = look_at(cam, P); self.target, self.tid, self.kind = P, oid, kind; self.fix_t0 = t
+        y0, p0 = y, p; y, p = look_at(cam, P); self.target, self.tid, self.kind = P, oid, kind; self.fix_t0 = t
         self.anchor = (y, p, y, p, self.hyaw[t]); self.fdur = self.rng.gamma(4.0, pol["fix_ms"] / 4.0)
         self.recent = (self.recent + [oid])[-3:]
+        vf = pol.get("shift_dps", 0.0) * dt_s; Am = math.hypot(wrap_deg(y - y0), p - p0)
+        if vf > 0 and Am > vf:                                                 # large shift: spread over frames (peak gaze speed)
+            d = int(math.ceil(Am / vf))
+            while Am * max(min_jerk((i + 1) / d) - min_jerk(i / d) for i in range(d)) > vf:
+                d += 1
+            self.transit = dict(y0=y0, p0=p0, k=1, d=d); f = min_jerk(1.0 / d)
+            y, p = y0 + f * wrap_deg(y - y0), p0 + f * (p - p0)
         self.log.append(dict(t=t, id=oid, kind=kind, amp_deg=round(A, 2), P=[round(float(x), 3) for x in P], cause=cause, a_near=None))
         self.gy_prev = y; return y, float(np.clip(p, self.hpitch[t] + PITCH_LIM[0], self.hpitch[t] + PITCH_LIM[1])), True
 
