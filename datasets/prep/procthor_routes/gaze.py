@@ -269,6 +269,16 @@ POLICIES["hw8r"] = dict(HW8_EYE, hw8="replay", novel=True, head_wn=20.0)
 POLICIES["hw8s"] = dict(HW8_EYE, hw8="sm", novel=True, sm=dict(rate_move=26.0 * 1.8, rate_pause=30.0 * 1.8))
 POLICIES["hw8ra"] = dict(POLICIES["hw8r"], onset_step=False, rng_name="hw8r")  # option A (4d onset jump), pending George;
 POLICIES["hw8sa"] = dict(POLICIES["hw8s"], onset_step=False, rng_name="hw8s")  # same walks / heads / draws as B
+# pose-only search previews (2026-12-16; pending George): 0 = search start (unsmoothed), 1 = best fit, 2 = best fit with
+# held-out z <= 1.1x start. Same walks as hw8r / hw8s (rng_name); eye = B.
+POLICIES["hw8r0"] = dict(POLICIES["hw8r"], head_wn=None, part_wn=None, rng_name="hw8r")
+POLICIES["hw8r1"] = dict(POLICIES["hw8r0"], part_wn=1 / 0.13987536930720945, motion_kw=dict(tau=1.0014933241835309))
+POLICIES["hw8r2"] = dict(POLICIES["hw8r0"], head_wn=1 / 0.03294254452313132, part_wn=1 / 0.14838070806387127, motion_kw=dict(tau=1.4884442286553132))
+POLICIES["hw8s0"] = dict(POLICIES["hw8s"], head_wn=None, part_wn=None, sm=None, rng_name="hw8s")
+POLICIES["hw8s1"] = dict(POLICIES["hw8s0"], head_wn=1 / 0.057750834846605974, part_wn=1 / 0.33440610353946104, sm=dict(
+    rate_move=51.162987686376866, rate_pause=33.92175200036992, amp_p50=36.94419799661902, amp_sig=0.7666850099380473, hold_move=0.2,
+    hold_pause=1.4624982334153889, dur0=0.18477934104857308, dur_k=174.77361275331089, p_return=0.35957981864070404,
+    back_max=0.3257618058512687, sway=4.56759123126906, cv_sd=0.08578225760237686, cv_tau=2.4459567541584604))
 # round 3 (George 2026-12-15): novel=True: the route is hw8.novel_route (novelty-biased goals on the plan's reachable grid,
 # from the plan's start point) instead of the goalwalks route; walking speed x hw8.SPEED (1.5)
 SEG_CLASSES = ("floor", "wall", "door", "furniture", "other")
