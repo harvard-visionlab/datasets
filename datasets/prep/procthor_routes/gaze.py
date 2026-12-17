@@ -299,6 +299,9 @@ POLICIES["hw8e3"] = dict(POLICIES["hw8r6"], shift_dps=300.0)                    
 # distance preference, metres) instead of round 4's rare far-only floor (w_floor 0.1 x (d / 6)^2).
 POLICIES["hw8f1"] = dict(POLICIES["hw8e2"], w_floor=1.0, floor_mode=3.3, floor_sig=0.5)          # floor as likely as route
 POLICIES["hw8f2"] = dict(POLICIES["hw8e2"], w_floor=3.0, floor_mode=3.3, floor_sig=0.5)          # floor preferred
+# batch 3 (batch 2: gaze pitch p50 z still -2.3; 15-20 deg shifts +5, likely the staircase's saturating e0 steps):
+POLICIES["hw8g1"] = dict(POLICIES["hw8e2"], w_floor=2.0, floor_mode=2.5, floor_sig=0.5)          # nearer floor (~30 deg down)
+POLICIES["hw8g2"] = dict(POLICIES["hw8g1"], stair=False)                                         # + no staircase steps
 # round 3 (George 2026-12-15): novel=True: the route is hw8.novel_route (novelty-biased goals on the plan's reachable grid,
 # from the plan's start point) instead of the goalwalks route; walking speed x hw8.SPEED (1.5)
 SEG_CLASSES = ("floor", "wall", "door", "furniture", "other")
