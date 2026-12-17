@@ -293,6 +293,10 @@ POLICIES["hw8s6"] = dict(POLICIES["hw8s1"], sm=dict(POLICIES["hw8s1"]["sm"], p_f
 POLICIES["hw8e1"] = dict(POLICIES["hw8r6"], onset_step=False, shift_dps=300.0)                   # A + multi-frame shifts
 POLICIES["hw8e2"] = dict(POLICIES["hw8e1"], onset_over=0.15)                                     # + gaze leads the head
 POLICIES["hw8e3"] = dict(POLICIES["hw8r6"], shift_dps=300.0)                                     # B + multi-frame shifts
+# floor look-ahead (George 2026-12-17: match people's walking gaze pitch median, 26 deg down = the floor ~3.3 m ahead at
+# 1.6 m eye height, 4-5 steps; the near-body tail (p90 61 deg: hands, feet) is not a target, gaze_pitch_p90 left out of the
+# fit by decision). Floor points on the path weighted w_floor x exp(-|ln(d / floor_mode)| / floor_sig) (look-ahead
+# distance preference, metres) instead of round 4's rare far-only floor (w_floor 0.1 x (d / 6)^2).
 # round 3 (George 2026-12-15): novel=True: the route is hw8.novel_route (novelty-biased goals on the plan's reachable grid,
 # from the plan's start point) instead of the goalwalks route; walking speed x hw8.SPEED (1.5)
 SEG_CLASSES = ("floor", "wall", "door", "furniture", "other")
@@ -847,7 +851,9 @@ class Gaze:
             # route points at eye level (travel, height route_h); floor points (path) weighted w_floor x (d / floor_d)^2,
             # so floor fixations are rare and mostly far ahead (flat indoor floors: no foothold search)
             for kind, y, w in (("travel", pol.get("route_h", 1.0), 1.0),
-                               ("path", 0.0, 1.0 if fd is None else pol["w_floor"] * min(1.0, (d / fd) ** 2))):
+                               ("path", 0.0, 1.0 if fd is None else pol["w_floor"] * (
+                                   math.exp(-abs(math.log(d / pol["floor_mode"])) / pol["floor_sig"]) if pol.get("floor_mode")
+                                   else min(1.0, (d / fd) ** 2)))):
                 P = np.array([self.pos[k, 0], y, self.pos[k, 1]])
                 if w > 0 and self._seen_ok(t, k, P, frame):
                     cands.append((kind, P, w, kind))
