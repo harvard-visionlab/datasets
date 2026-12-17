@@ -309,8 +309,8 @@ POLICIES["hw8h1"] = dict(POLICIES["hw8e1"], w_floor=1.0, floor_mode=3.3, floor_s
 POLICIES["hw8h2"] = dict(POLICIES["hw8h1"], el0=26.0, w_floor=2.0)
 # batch 5 candidate (tjepa-redux): the walking elevation prior relative to the head, drawn per pick from people's
 # per-frame eye-in-head pitch on walking frames (Nymeria, chord speed > 0.2 m/s, 1.6 M frames; + = down; p50 15.0, sd 11):
-# 5 % quantiles, outermost 2.5 % clipped to p5 / p95
-EIH_PITCH_Q = (-2.1, -2.1, 1.7, 4.2, 6.2, 7.9, 9.4, 10.8, 12.2, 13.6, 15.0, 16.4, 17.9, 19.5, 21.2, 23.0, 25.1, 27.4, 30.3, 34.4, 34.4)
+# 5 % quantiles incl. min / max (the whole distribution, no clip)
+EIH_PITCH_Q = (-42.6, -2.1, 1.7, 4.2, 6.2, 7.9, 9.4, 10.8, 12.2, 13.6, 15.0, 16.4, 17.9, 19.5, 21.2, 23.0, 25.1, 27.4, 30.3, 34.4, 60.7)
 POLICIES["hw8i1"] = dict(POLICIES["hw8h1"], el0=None, el_eih=EIH_PITCH_Q)
 POLICIES["hw8i2"] = dict(POLICIES["hw8i1"], w_floor=0.3)                                         # less floor (seen_any)
 # round 3 (George 2026-12-15): novel=True: the route is hw8.novel_route (novelty-biased goals on the plan's reachable grid,
