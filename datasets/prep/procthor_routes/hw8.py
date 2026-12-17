@@ -407,17 +407,18 @@ def gait_sway(pos, ref, s, rng, g):
 
 
 def motion(variant, plan_pos, goal_frames, N, lib, rng, plan_rooms=None, objects=None, obj_rooms=None, speed=SPEED, head_wn=None, head_zeta=1.0, part_wn=None, sm=None, tau=0.7,
-           route_smooth=0.3, pauses=False, recenter=None, gait=None):
+           route_smooth=0.3, pauses=False, recenter=None, gait=None, w_cost=None):
     """Re-timed body path and head for one walk. variant 'replay' | 'sm'. plan_pos [M, 2] (x_u, z_u); goal_frames
     (plan frame indices, >= 0); plan_rooms [M] room per plan frame; objects [k, 3] (x_u, z_u, y) with obj_rooms [k].
     Returns dict pos_u [N, 2], travel_deg [N], head_yaw_deg [N], head_pitch_deg [N], state [N] (moving / pause /
     pre_walk / start), goal_frames [len(goal_frames)] (first frame at or past each goal, N if not reached), s [N].
     Rule options (George 2026-12-16, off by default): route_smooth (m, corner cutting; rule 2), pauses (replay pause
     durations; rule 3), recenter (replay discrete re-centering; rule 5), gait (dict, head/camera sway; rule 1); hw8s fast
-    head shifts via sm p_fast / fast_k (rule 4)."""
+    head shifts via sm p_fast / fast_k (rule 4). w_cost: replay window-cost overrides (W_COST keys, e.g. spont: the
+    penalty on spontaneous pauses; 0 lets them occur at the library rate)."""
     R = Route(plan_pos, smooth=route_smooth); gf = np.asarray(goal_frames, int); stops = R.s_of(R.s_plan[gf]); lib = scaled(lib, speed)
     if variant == "replay":
-        s, off, hp, src, dh = replay(R, stops, N, lib, rng, pauses=pauses); pos = R.at(s); ref = travel_ref(pos)
+        s, off, hp, src, dh = replay(R, stops, N, lib, rng, w=dict(W_COST, **(w_cost or {})), pauses=pauses); pos = R.at(s); ref = travel_ref(pos)
         hy = complementary(ref, off, dh, tau=tau, tgt_wn=part_wn, recenter=recenter)
         paused = np.r_[True, np.diff(s) < STILL * DT]
     else:
