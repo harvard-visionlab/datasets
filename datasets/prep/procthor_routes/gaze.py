@@ -313,6 +313,11 @@ POLICIES["hw8h2"] = dict(POLICIES["hw8h1"], el0=26.0, w_floor=2.0)
 EIH_PITCH_Q = (-42.6, -2.1, 1.7, 4.2, 6.2, 7.9, 9.4, 10.8, 12.2, 13.6, 15.0, 16.4, 17.9, 19.5, 21.2, 23.0, 25.1, 27.4, 30.3, 34.4, 60.7)
 POLICIES["hw8i1"] = dict(POLICIES["hw8h1"], el0=None, el_eih=EIH_PITCH_Q)
 POLICIES["hw8i2"] = dict(POLICIES["hw8i1"], w_floor=0.3)                                         # less floor (seen_any)
+# batch 6 (batch 4: pitch fixed, z -0.5; left: 15-20 deg shifts +5.5, gain on > 60 deg turns -4.9): the staircase's
+# catch-up saccades were saturating e0 steps (<= 20 deg), so big turns became chains of 15-20 deg shifts. stair_full: a
+# catch-up saccade goes to the movement's end point like the onset saccade (multi-frame shifts keep the per-frame step)
+POLICIES["hw8j1"] = dict(POLICIES["hw8i1"], w_floor=2.0, stair_full=True)
+POLICIES["hw8j2"] = dict(POLICIES["hw8j1"], stair_eih=10.0)                                      # catch up a little earlier
 # round 3 (George 2026-12-15): novel=True: the route is hw8.novel_route (novelty-biased goals on the plan's reachable grid,
 # from the plan's start point) instead of the goalwalks route; walking speed x hw8.SPEED (1.5)
 SEG_CLASSES = ("floor", "wall", "door", "furniture", "other")
@@ -976,7 +981,7 @@ class Gaze:
                     k += 1
                 lim = 0.8 * pol["yaw_lim"]; dH = wrap_deg(hy[k] - hy[t]) * (1.0 + pol.get("onset_over", 0.0))
                 self.onset_goal = hy[t] + float(np.clip(dH, -lim, lim))
-                self.onset_pending = True; self.onset_step = bool(catch) or bool(pol.get("onset_step"))
+                self.onset_pending = True; self.onset_step = bool(catch and not pol.get("stair_full")) or bool(pol.get("onset_step"))
             self.turn_dir = sd
             if self.onset_pending and (not sd or wrap_deg(self.onset_goal - y) * sd < pol["onset_min"]):
                 self.onset_pending = False                                     # head stopped, or gaze already there
