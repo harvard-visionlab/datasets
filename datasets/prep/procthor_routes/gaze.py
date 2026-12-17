@@ -297,6 +297,8 @@ POLICIES["hw8e3"] = dict(POLICIES["hw8r6"], shift_dps=300.0)                    
 # 1.6 m eye height, 4-5 steps; the near-body tail (p90 61 deg: hands, feet) is not a target, gaze_pitch_p90 left out of the
 # fit by decision). Floor points on the path weighted w_floor x exp(-|ln(d / floor_mode)| / floor_sig) (look-ahead
 # distance preference, metres) instead of round 4's rare far-only floor (w_floor 0.1 x (d / 6)^2).
+POLICIES["hw8f1"] = dict(POLICIES["hw8e2"], w_floor=1.0, floor_mode=3.3, floor_sig=0.5)          # floor as likely as route
+POLICIES["hw8f2"] = dict(POLICIES["hw8e2"], w_floor=3.0, floor_mode=3.3, floor_sig=0.5)          # floor preferred
 # round 3 (George 2026-12-15): novel=True: the route is hw8.novel_route (novelty-biased goals on the plan's reachable grid,
 # from the plan's start point) instead of the goalwalks route; walking speed x hw8.SPEED (1.5)
 SEG_CLASSES = ("floor", "wall", "door", "furniture", "other")
