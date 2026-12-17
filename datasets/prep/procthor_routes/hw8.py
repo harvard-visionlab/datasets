@@ -165,12 +165,14 @@ def pause_left(lib):
     return lib["_pleft"]
 
 
-def replay(route, stops, N, lib, rng, w=W_COST, pauses=False):
+def replay(route, stops, N, lib, rng, w=W_COST, pauses=False, pause_q=None):
     """Speed along the route, head offset (deg, re travel) and head pitch per frame from matched Nymeria windows.
     stops: arc lengths where the walk should pause (goal arrivals). Returns s [N], off [N], hp [N], src [N] (library idx).
     pauses (George 2026-12-16, rule 3): each pause gets a duration drawn from the Nymeria pause durations (as hw8s); while
     it lasts, windows that are paused with about the remaining time left are chosen (a segment is cut where the window's
-    pause and the drawn pause disagree), so pause lengths follow people instead of the 2 s segment grid."""
+    pause and the drawn pause disagree), so pause lengths follow people instead of the 2 s segment grid.
+    pause_q (George 2026-12-17: match people's pause median as the scorer measures it): pause durations drawn from these
+    quantiles (people's chord-measured pauses, evenly spaced probabilities) instead of the library's instantaneous ones."""
     cand = np.nonzero(lib["valid"])[0][::w["step"]]
     if pauses:
         PL = pause_left(lib); Fpl = PL[cand]; Fp = lib["paused"][cand]
@@ -204,7 +206,7 @@ def replay(route, stops, N, lib, rng, w=W_COST, pauses=False):
             if pauses and route.end - pos_s >= 0.2:
                 ip = sp[k] < STILL
                 if ip and not was_p:                                             # pause onset: draw its duration
-                    prem = float(rng.choice(lib["pause_s"]))
+                    prem = float(np.interp(rng.random(), np.linspace(0, 1, len(pause_q)), pause_q)) if pause_q else float(rng.choice(lib["pause_s"]))
                 if k >= 2 and was_p and ip == (prem <= 0.0):                     # window and drawn pause disagree: re-pick
                     L = k; sp, of, hq = sp[:L], of[:L], hq[:L]; break
             pos_s = min(pos_s + max(sp[k], 0.0) * DT, route.end); s[t + k] = pos_s; off[t + k] = of[k]; hp[t + k] = hq[k]; src[t + k] = i0 + k
@@ -407,7 +409,7 @@ def gait_sway(pos, ref, s, rng, g):
 
 
 def motion(variant, plan_pos, goal_frames, N, lib, rng, plan_rooms=None, objects=None, obj_rooms=None, speed=SPEED, head_wn=None, head_zeta=1.0, part_wn=None, sm=None, tau=0.7,
-           route_smooth=0.3, pauses=False, recenter=None, gait=None, w_cost=None):
+           route_smooth=0.3, pauses=False, recenter=None, gait=None, w_cost=None, pause_q=None):
     """Re-timed body path and head for one walk. variant 'replay' | 'sm'. plan_pos [M, 2] (x_u, z_u); goal_frames
     (plan frame indices, >= 0); plan_rooms [M] room per plan frame; objects [k, 3] (x_u, z_u, y) with obj_rooms [k].
     Returns dict pos_u [N, 2], travel_deg [N], head_yaw_deg [N], head_pitch_deg [N], state [N] (moving / pause /
@@ -415,10 +417,10 @@ def motion(variant, plan_pos, goal_frames, N, lib, rng, plan_rooms=None, objects
     Rule options (George 2026-12-16, off by default): route_smooth (m, corner cutting; rule 2), pauses (replay pause
     durations; rule 3), recenter (replay discrete re-centering; rule 5), gait (dict, head/camera sway; rule 1); hw8s fast
     head shifts via sm p_fast / fast_k (rule 4). w_cost: replay window-cost overrides (W_COST keys, e.g. spont: the
-    penalty on spontaneous pauses; 0 lets them occur at the library rate)."""
+    penalty on spontaneous pauses; 0 lets them occur at the library rate). pause_q: replay pause-duration quantiles."""
     R = Route(plan_pos, smooth=route_smooth); gf = np.asarray(goal_frames, int); stops = R.s_of(R.s_plan[gf]); lib = scaled(lib, speed)
     if variant == "replay":
-        s, off, hp, src, dh = replay(R, stops, N, lib, rng, w=dict(W_COST, **(w_cost or {})), pauses=pauses); pos = R.at(s); ref = travel_ref(pos)
+        s, off, hp, src, dh = replay(R, stops, N, lib, rng, w=dict(W_COST, **(w_cost or {})), pauses=pauses, pause_q=pause_q); pos = R.at(s); ref = travel_ref(pos)
         hy = complementary(ref, off, dh, tau=tau, tgt_wn=part_wn, recenter=recenter)
         paused = np.r_[True, np.diff(s) < STILL * DT]
     else:
