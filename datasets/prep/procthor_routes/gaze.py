@@ -359,6 +359,8 @@ POLICIES["hw8m5"] = head_p5(dict(POLICIES["hw8m2"], land_range=True))
 # (replaces onset_over); onset targets weighted by |amplitude - aim amplitude| (symmetric)
 PEOPLE_ONSET_GAIN = ((0, 30, 1.36), (30, 60, 1.22), (60, 1e9, 1.13))
 POLICIES["hw8m6"] = dict(POLICIES["hw8m5"], onset_gain=PEOPLE_ONSET_GAIN, onset_sym=True)
+# m7 (m5 300: walking gaze pitch p50 19.4 vs people 26.3, z -5.3): floor look-ahead preferred, one factor on m5
+POLICIES["hw8m7"] = dict(POLICIES["hw8m5"], w_floor=3.0)
 # round 3 (George 2026-12-15): novel=True: the route is hw8.novel_route (novelty-biased goals on the plan's reachable grid,
 # from the plan's start point) instead of the goalwalks route; walking speed x hw8.SPEED (1.5)
 SEG_CLASSES = ("floor", "wall", "door", "furniture", "other")
