@@ -340,6 +340,8 @@ POLICIES["hw8m2"] = dict(POLICIES["hw8m1"], refix=0.5, refix_amp=PEOPLE_SHIFT_AM
 # hw8m3 (m1 300: onset_over 0.1 left gain on 30-60 / 60+ deg head moves at .98 / .92 vs people's 1.14 / 1.09): m1 +
 # land_range (batch 7's k1: the eye range applies where the gaze lands, so long turns are not cut at 28 deg from the head now)
 POLICIES["hw8m3"] = dict(POLICIES["hw8m1"], land_range=True)
+# hw8m4 (m2 300: refix 0.5/s raised shifts/s 2.04 -> 2.13, people 2.29; fix_s_p90 z +4.3 -> +2.3): refix rate 1.0/s
+POLICIES["hw8m4"] = dict(POLICIES["hw8m2"], refix=1.0)
 # round 3 (George 2026-12-15): novel=True: the route is hw8.novel_route (novelty-biased goals on the plan's reachable grid,
 # from the plan's start point) instead of the goalwalks route; walking speed x hw8.SPEED (1.5)
 SEG_CLASSES = ("floor", "wall", "door", "furniture", "other")
