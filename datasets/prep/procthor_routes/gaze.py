@@ -382,6 +382,12 @@ POLICIES["hw8n3"] = dict(POLICIES["hw8m5"], shift_dps=250.0)
 # profile, so medium shifts peak well under the limit and per-frame sizes spread out. Training choice (people's gaze shifts
 # fit in 1-2 frames at 11.3 Hz). shift_mean 11 deg/frame (124 deg/s mean, min-jerk peak <= ~1.9x), shift_dps 250 kept as bound
 POLICIES["hw8n4"] = dict(POLICIES["hw8m5"], shift_dps=250.0, shift_mean=11.0)
+# v2 (George 2026-12-18): walking speed x1.0; only pause_q re-tuned so measured pause_s_p50 matches people's (slow walking
+# counts as paused at x1.0). Pose-only sweep (n=300 search): k 0.4 -> z +3.7, k 0.2 -> z -1.5; k 0.26 interpolates to z ~0.
+# v2m = m5's eye, v2n = n1's eye (shift_dps 225)
+POLICIES["hw8v2m"] = dict(POLICIES["hw8m5"], motion_kw=dict(POLICIES["hw8m5"]["motion_kw"], speed=1.0,
+                                                           pause_q=[round(0.26 * q, 3) for q in PAUSE_Q_PEOPLE]))
+POLICIES["hw8v2n"] = dict(POLICIES["hw8v2m"], shift_dps=225.0)
 # round 3 (George 2026-12-15): novel=True: the route is hw8.novel_route (novelty-biased goals on the plan's reachable grid,
 # from the plan's start point) instead of the goalwalks route; walking speed x hw8.SPEED (1.5)
 SEG_CLASSES = ("floor", "wall", "door", "furniture", "other")
