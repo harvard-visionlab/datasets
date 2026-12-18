@@ -337,6 +337,9 @@ POLICIES["hw8m1"] = dict(POLICIES["hw8m0"], onset_over=0.1)
 # deg); the fixation's remaining dwell carries over (splits fixations, no extra dwell on the object)
 PEOPLE_SHIFT_AMP = ((0, 5, 0.005), (5, 10, 0.261), (10, 15, 0.177), (15, 20, 0.123), (20, 25, 0.088), (25, 30, 0.063), (30, 90, 0.284))
 POLICIES["hw8m2"] = dict(POLICIES["hw8m1"], refix=0.5, refix_amp=PEOPLE_SHIFT_AMP)
+# hw8m3 (m1 300: onset_over 0.1 left gain on 30-60 / 60+ deg head moves at .98 / .92 vs people's 1.14 / 1.09): m1 +
+# land_range (batch 7's k1: the eye range applies where the gaze lands, so long turns are not cut at 28 deg from the head now)
+POLICIES["hw8m3"] = dict(POLICIES["hw8m1"], land_range=True)
 # round 3 (George 2026-12-15): novel=True: the route is hw8.novel_route (novelty-biased goals on the plan's reachable grid,
 # from the plan's start point) instead of the goalwalks route; walking speed x hw8.SPEED (1.5)
 SEG_CLASSES = ("floor", "wall", "door", "furniture", "other")
