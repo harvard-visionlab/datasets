@@ -369,6 +369,11 @@ POLICIES["hw8m8"] = dict(POLICIES["hw8m6"], onset_gain=PEOPLE_GAIN_ALL)
 # diagnostic, not a candidate (tjepa-redux 2026-12-18: m5's head turns more per 40 frames than people's because of the x1.5
 # walking speed; turning per metre matches): m5 at people's walking speed, to show George what the speed choice costs
 POLICIES["hw8m5v1"] = dict(POLICIES["hw8m5"], motion_kw=dict(POLICIES["hw8m5"]["motion_kw"], speed=1.0))
+# round n (tjepa-redux 2026-12-18, n10 step 8: the dissociation survives with eye-camera per-frame turn p99 <= ~22 deg; m5 has
+# 6 % of frames > 20 deg): those frames are shifts executed at the 300 deg/s peak (26.5 deg/frame at 11.3 Hz): single-frame
+# shifts of 20-26 deg (37 %) and 2-frame shifts of 28-46 deg (39 %). The 28 deg onset clip is not the cause. Execution
+# only: shifts spread over more frames at a lower peak speed (amplitudes, targets and timing unchanged)
+POLICIES["hw8n1"] = dict(POLICIES["hw8m5"], shift_dps=225.0)
 # round 3 (George 2026-12-15): novel=True: the route is hw8.novel_route (novelty-biased goals on the plan's reachable grid,
 # from the plan's start point) instead of the goalwalks route; walking speed x hw8.SPEED (1.5)
 SEG_CLASSES = ("floor", "wall", "door", "furniture", "other")
