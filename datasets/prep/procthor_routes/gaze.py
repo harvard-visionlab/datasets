@@ -377,6 +377,11 @@ POLICIES["hw8n1"] = dict(POLICIES["hw8m5"], shift_dps=225.0)
 # n3 (n1 300: eye-camera p99 20.0, > 20 deg 1.0 %; fit 2.67 vs m5 2.51 from gaze/head gain on > 30 deg head moves -4):
 # a smaller slow-down, 22.1 deg/frame (the dissociation bound p99 <= ~22)
 POLICIES["hw8n3"] = dict(POLICIES["hw8m5"], shift_dps=250.0)
+# n4 (tjepa-redux: n1 moved the block to a shelf just under the peak-speed limit, because every shift took the fewest
+# frames allowed; kept sets decay smoothly): shift duration grows with amplitude, frames = ceil(A / shift_mean), minimum-jerk
+# profile, so medium shifts peak well under the limit and per-frame sizes spread out. Training choice (people's gaze shifts
+# fit in 1-2 frames at 11.3 Hz). shift_mean 11 deg/frame (124 deg/s mean, min-jerk peak <= ~1.9x), shift_dps 250 kept as bound
+POLICIES["hw8n4"] = dict(POLICIES["hw8m5"], shift_dps=250.0, shift_mean=11.0)
 # round 3 (George 2026-12-15): novel=True: the route is hw8.novel_route (novelty-biased goals on the plan's reachable grid,
 # from the plan's start point) instead of the goalwalks route; walking speed x hw8.SPEED (1.5)
 SEG_CLASSES = ("floor", "wall", "door", "furniture", "other")
@@ -1109,8 +1114,9 @@ class Gaze:
         self.anchor = (y, p, y, p, self.hyaw[t]); self.fdur = left if rf is not None else self.rng.gamma(4.0, pol["fix_ms"] / 4.0)
         self.recent = (self.recent + [oid])[-3:]
         vf = pol.get("shift_dps", 0.0) * dt_s; Am = math.hypot(wrap_deg(y - y0), p - p0)
-        if vf > 0 and Am > vf:                                                 # large shift: spread over frames (peak gaze speed)
-            d = int(math.ceil(Am / vf))
+        sm = pol.get("shift_mean")                                              # duration law: frames = ceil(A / mean deg per frame)
+        if vf > 0 and (Am > vf or (sm and Am > sm)):                           # large shift: spread over frames (peak gaze speed)
+            d = max(int(math.ceil(Am / vf)), int(math.ceil(Am / sm)) if sm else 1)
             while Am * max(min_jerk((i + 1) / d) - min_jerk(i / d) for i in range(d)) > vf:
                 d += 1
             self.transit = dict(y0=y0, p0=p0, k=1, d=d); f = min_jerk(1.0 / d)
