@@ -374,6 +374,9 @@ POLICIES["hw8m5v1"] = dict(POLICIES["hw8m5"], motion_kw=dict(POLICIES["hw8m5"]["
 # shifts of 20-26 deg (37 %) and 2-frame shifts of 28-46 deg (39 %). The 28 deg onset clip is not the cause. Execution
 # only: shifts spread over more frames at a lower peak speed (amplitudes, targets and timing unchanged)
 POLICIES["hw8n1"] = dict(POLICIES["hw8m5"], shift_dps=225.0)
+# n3 (n1 300: eye-camera p99 20.0, > 20 deg 1.0 %; fit 2.67 vs m5 2.51 from gaze/head gain on > 30 deg head moves -4):
+# a smaller slow-down, 22.1 deg/frame (the dissociation bound p99 <= ~22)
+POLICIES["hw8n3"] = dict(POLICIES["hw8m5"], shift_dps=250.0)
 # round 3 (George 2026-12-15): novel=True: the route is hw8.novel_route (novelty-biased goals on the plan's reachable grid,
 # from the plan's start point) instead of the goalwalks route; walking speed x hw8.SPEED (1.5)
 SEG_CLASSES = ("floor", "wall", "door", "furniture", "other")
