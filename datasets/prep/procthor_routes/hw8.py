@@ -217,21 +217,37 @@ def replay(route, stops, N, lib, rng, w=W_COST, pauses=False, pause_q=None):
     return s, wrap(off), hp, src, dh
 
 
-def complementary(ref, off, dh, tau=0.7, tgt_wn=None, recenter=None):
+def complementary(ref, off, dh, tau=0.7, tgt_wn=None, recenter=None, rng=None, walking=None):
     """Head yaw: the human's own head rotation per frame (dh, world) plus a slow pull (time constant tau s) towards the
     walk's travel + the human offset, so head kinematics stay human while the head stays anchored to this route.
     recenter (George 2026-12-16, rule 5) = dict(thresh deg, gain, dur0 s, dur_k deg/s): instead of the continuous pull,
     when the head is more than thresh off the target a discrete min-jerk head turn removes gain x the error (duration
-    dur0 + A / dur_k, as hw8s head moves); no drift in between."""
+    dur0 + A / dur_k, as hw8s head moves); no drift in between.
+    recenter hold_q (George 2026-12-17, return to path; tjepa-redux: people's head-on-path excursions reverse within ~0.7 s,
+    ours persist): once the head is more than hold_band deg off the travel direction, it turns back to it (same
+    min-jerk move, removing hold_gain x the head-on-path angle) after a duration drawn from hold_q (people's head-on-path
+    excursion durations, s, evenly spaced quantiles), on walking frames only (walking [n] bool); rng draws the durations."""
     n = len(ref); hy = np.zeros(n); hy[0] = ref[0] + off[0]; k = 1.0 - math.exp(-DT / tau)
     tg = np.degrees(np.unwrap(np.radians(np.asarray(ref, float) + off)))
     tg = inertia(tg, tgt_wn) if tgt_wn else tg                                 # smooth pull target (route kinks, cross-fades)
     if recenter:
-        rc = dict(dict(thresh=25.0, gain=0.9, dur0=0.25, dur_k=120.0), **recenter); inc = np.zeros(n + 1); busy = 0
+        rc = dict(dict(thresh=25.0, gain=0.9, dur0=0.25, dur_k=120.0, hold_q=None, hold_band=5.0, hold_gain=1.0), **recenter)
+        inc = np.zeros(n + 1); busy = 0; hq = rc["hold_q"]; x0 = None; rng = rng if rng is not None else np.random.default_rng(0)
+        draw = lambda: float(np.interp(rng.random(), np.linspace(0, 1, len(hq)), hq)) / DT
         for t in range(1, n):
-            h = hy[t - 1] + dh[t]; e = float(wrap(tg[t] - h))
+            h = hy[t - 1] + dh[t]; e = float(wrap(tg[t] - h)); A = None
+            if hq:                                                             # head-on-path excursion clock
+                ep = float(wrap(ref[t] - h - inc[t]))
+                if abs(ep) <= rc["hold_band"] or (walking is not None and not walking[t]):
+                    x0 = None
+                elif x0 is None:
+                    x0, D = t, draw()
             if t >= busy and abs(e) > rc["thresh"]:
-                A = rc["gain"] * e; d = max(2, int(round((rc["dur0"] + abs(A) / rc["dur_k"]) / DT)))
+                A = rc["gain"] * e
+            elif hq and t >= busy and x0 is not None and t - x0 >= D:
+                A = rc["hold_gain"] * ep; x0 = None
+            if A is not None:
+                d = max(2, int(round((rc["dur0"] + abs(A) / rc["dur_k"]) / DT)))
                 r = mj(np.arange(d + 1) / d); m = min(d, n - t); inc[t:t + m] += np.diff(A * r)[:m]; busy = t + d
             hy[t] = h + inc[t]
         return wrap(hy)
@@ -421,8 +437,8 @@ def motion(variant, plan_pos, goal_frames, N, lib, rng, plan_rooms=None, objects
     R = Route(plan_pos, smooth=route_smooth); gf = np.asarray(goal_frames, int); stops = R.s_of(R.s_plan[gf]); lib = scaled(lib, speed)
     if variant == "replay":
         s, off, hp, src, dh = replay(R, stops, N, lib, rng, w=dict(W_COST, **(w_cost or {})), pauses=pauses, pause_q=pause_q); pos = R.at(s); ref = travel_ref(pos)
-        hy = complementary(ref, off, dh, tau=tau, tgt_wn=part_wn, recenter=recenter)
         paused = np.r_[True, np.diff(s) < STILL * DT]
+        hy = complementary(ref, off, dh, tau=tau, tgt_wn=part_wn, recenter=recenter, rng=rng if recenter and recenter.get("hold_q") else None, walking=~paused)
     else:
         doors = R.s_of(R.s_plan[1:][np.diff(plan_rooms) != 0]) if plan_rooms is not None else np.zeros(0)
         s, paused = sm_speed(R, stops, doors, N, lib, rng, p=dict(SM, **(sm or {}))); pos = R.at(s); ref = travel_ref(pos); src = np.full(N, -1)
