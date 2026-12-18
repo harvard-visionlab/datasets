@@ -227,16 +227,21 @@ def complementary(ref, off, dh, tau=0.7, tgt_wn=None, recenter=None, rng=None, w
     ours persist): once the head is more than hold_band deg off the travel direction, it turns back to it (same
     min-jerk move, removing hold_gain x the head-on-path angle) after a duration drawn from hold_q (people's head-on-path
     excursion durations, s, evenly spaced quantiles), on walking frames only (walking [n] bool); rng draws the durations.
-    hold_ref "target": the clock and the return use the drift from the pull target (travel + human offset) instead."""
+    hold_ref "target": the clock and the return use the drift from the pull target (travel + human offset) instead.
+    pull_tau (s): with recenter, also a continuous decay of the drift from the target (time constant pull_tau; the
+    return as the second half of the excursion, no new head-move onset; tjepa-redux 2026-12-17)."""
     n = len(ref); hy = np.zeros(n); hy[0] = ref[0] + off[0]; k = 1.0 - math.exp(-DT / tau)
     tg = np.degrees(np.unwrap(np.radians(np.asarray(ref, float) + off)))
     tg = inertia(tg, tgt_wn) if tgt_wn else tg                                 # smooth pull target (route kinks, cross-fades)
     if recenter:
-        rc = dict(dict(thresh=25.0, gain=0.9, dur0=0.25, dur_k=120.0, hold_q=None, hold_band=5.0, hold_gain=1.0, hold_ref="path"), **recenter)
+        rc = dict(dict(thresh=25.0, gain=0.9, dur0=0.25, dur_k=120.0, hold_q=None, hold_band=5.0, hold_gain=1.0, hold_ref="path", pull_tau=None), **recenter)
         inc = np.zeros(n + 1); busy = 0; hq = rc["hold_q"]; x0 = None; rng = rng if rng is not None else np.random.default_rng(0)
         draw = lambda: float(np.interp(rng.random(), np.linspace(0, 1, len(hq)), hq)) / DT
         for t in range(1, n):
-            h = hy[t - 1] + dh[t]; e = float(wrap(tg[t] - h)); A = None
+            h = hy[t - 1] + dh[t]; A = None
+            if rc["pull_tau"]:                                                  # + continuous decay towards the target
+                h = h + float(wrap(tg[t] - h - inc[t])) * (1.0 - math.exp(-DT / rc["pull_tau"]))
+            e = float(wrap(tg[t] - h))
             if hq:                                                             # head-on-path excursion clock
                 ep = float(wrap(ref[t] - h - inc[t])) if rc["hold_ref"] == "path" else float(wrap(tg[t] - h - inc[t]))
                 if abs(ep) <= rc["hold_band"] or (walking is not None and not walking[t]):
