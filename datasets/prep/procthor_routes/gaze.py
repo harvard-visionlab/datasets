@@ -342,6 +342,14 @@ POLICIES["hw8m2"] = dict(POLICIES["hw8m1"], refix=0.5, refix_amp=PEOPLE_SHIFT_AM
 POLICIES["hw8m3"] = dict(POLICIES["hw8m1"], land_range=True)
 # hw8m4 (m2 300: refix 0.5/s raised shifts/s 2.04 -> 2.13, people 2.29; fix_s_p90 z +4.3 -> +2.3): refix rate 1.0/s
 POLICIES["hw8m4"] = dict(POLICIES["hw8m2"], refix=1.0)
+# head P5 (round 8, pose-only; tjepa-redux: people's head-on-path excursions reverse within ~0.7 s, ours persist): return
+# to path. Once the head is > 10 deg off the travel direction while walking, after a duration drawn from people's
+# head-on-path excursion durations (Nymeria walking frames, band 10 deg, tjepa-redux job 3363453) x 2 (natural returns
+# end most excursions first), a min-jerk turn removes half the angle. 300 fresh walks: fit / held 1.74 / 3.94 -> 1.68 / 2.93
+HEAD_EXC_Q = (.088, .177, .177, .265, .354, .442, .442, .531, .619, .708, .708, .796, .92, 1.062, 1.239, 1.504, 1.77, 2.124, 2.566, 3.452, 24.87)
+def head_p5(pol):
+    mk = dict(pol["motion_kw"]); mk["recenter"] = dict(mk["recenter"], hold_q=[round(2 * q, 3) for q in HEAD_EXC_Q], hold_gain=0.5, hold_band=10.0)
+    return dict(pol, motion_kw=mk)
 # round 3 (George 2026-12-15): novel=True: the route is hw8.novel_route (novelty-biased goals on the plan's reachable grid,
 # from the plan's start point) instead of the goalwalks route; walking speed x hw8.SPEED (1.5)
 SEG_CLASSES = ("floor", "wall", "door", "furniture", "other")
