@@ -350,6 +350,9 @@ HEAD_EXC_Q = (.088, .177, .177, .265, .354, .442, .442, .531, .619, .708, .708, 
 def head_p5(pol):
     mk = dict(pol["motion_kw"]); mk["recenter"] = dict(mk["recenter"], hold_q=[round(2 * q, 3) for q in HEAD_EXC_Q], hold_gain=0.5, hold_band=10.0)
     return dict(pol, motion_kw=mk)
+# hw8m5: combination (one batch each, 300 walks, houses 5-164: m3 land_range fit 2.76 -> 2.53, 20-30 deg shift excess
+# +5.6 / +8.2 -> +3.9 / +6.8; m2 refix held 2.97 -> 2.67): P5 head + land_range + refix 0.5/s
+POLICIES["hw8m5"] = head_p5(dict(POLICIES["hw8m2"], land_range=True))
 # round 3 (George 2026-12-15): novel=True: the route is hw8.novel_route (novelty-biased goals on the plan's reachable grid,
 # from the plan's start point) instead of the goalwalks route; walking speed x hw8.SPEED (1.5)
 SEG_CLASSES = ("floor", "wall", "door", "furniture", "other")
