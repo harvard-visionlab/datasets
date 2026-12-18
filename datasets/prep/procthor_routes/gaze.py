@@ -331,6 +331,12 @@ POLICIES["hw8k2"] = dict(POLICIES["hw8k1"], w_floor=1.0)                        
 PAUSE_Q_PEOPLE = (0.09, 0.25, 0.4, 0.5, 0.58, 0.66, 0.74, 0.81, 0.88, 0.96, 1.12, 1.27, 1.43, 1.66, 1.95, 2.22, 2.61, 3.0, 3.54, 4.16, 5.0)
 POLICIES["hw8m0"] = dict(POLICIES["hw8j2"], motion_kw=dict(POLICIES["hw8j2"]["motion_kw"], pause_q=[round(0.8 * q, 3) for q in PAUSE_Q_PEOPLE]))
 POLICIES["hw8m1"] = dict(POLICIES["hw8m0"], onset_over=0.1)
+# hw8m2 (tjepa-redux: j2 300 shift sizes 5-10 deg -4.1, 20-30 deg +5.6 / +7.6, shifts/s -2.1): refixations. While a
+# fixation on an object / surface lasts, at rate refix /s the eye moves to another visible point of the same object
+# (seg colour), amplitude weighted by people's scorer-measured shift-size distribution (v4 N300 shares; 30+ spread to 90
+# deg); the fixation's remaining dwell carries over (splits fixations, no extra dwell on the object)
+PEOPLE_SHIFT_AMP = ((0, 5, 0.005), (5, 10, 0.261), (10, 15, 0.177), (15, 20, 0.123), (20, 25, 0.088), (25, 30, 0.063), (30, 90, 0.284))
+POLICIES["hw8m2"] = dict(POLICIES["hw8m1"], refix=0.5, refix_amp=PEOPLE_SHIFT_AMP)
 # round 3 (George 2026-12-15): novel=True: the route is hw8.novel_route (novelty-biased goals on the plan's reachable grid,
 # from the plan's start point) instead of the goalwalks route; walking speed x hw8.SPEED (1.5)
 SEG_CLASSES = ("floor", "wall", "door", "furniture", "other")
@@ -939,6 +945,32 @@ class Gaze:
             P = cam + 3.0 * np.array([math.sin(h) * math.cos(q), -math.sin(q), math.cos(h) * math.cos(q)]); A = am
         return ("heading", P, 1.0, "heading", A)
 
+    def _refix(self, t, frame, gy, gp):
+        """Refixation: another visible point of the fixated object / surface (its segmentation colour in the last eye frame),
+        amplitude weighted by people's saccade-amplitude density (refix_amp: (lo, hi, share) bins) / A (uniform pixel
+        samples: the number at amplitude A grows ~ A). None if none."""
+        pol = self.pol; camf, yawf, pitchf = frame[:3]; seg, dep = frame[4], frame[5]
+        ij = project(camf, yawf, pitchf, self.target)
+        if ij is None:
+            return None
+        i0, j0 = int(round(ij[0])), int(round(ij[1]))
+        if not (0 <= i0 < thor.H and 0 <= j0 < thor.W):
+            return None
+        ii, jj = np.nonzero(np.all(seg[..., :3] == seg[i0, j0, :3], axis=-1))
+        if len(ii) < 2:
+            return None
+        k = self.rng.choice(len(ii), min(len(ii), 96), replace=False); ii, jj = ii[k], jj[k]
+        Ps = backproject_many(camf, yawf, pitchf, ii, jj, dep[ii, jj]); cam = self.cam(t); w = []
+        for P in Ps:
+            ty, tp = look_at(cam, P); A = math.hypot(wrap_deg(ty - gy), tp - gp)
+            dens = next((sh / (hi - lo) for lo, hi, sh in pol["refix_amp"] if lo <= A < hi), 0.0)
+            w.append(dens / A if A >= 0.5 and self.ok(t, P) else 0.0)          # / A: pixels at amplitude A grow ~ A
+        w = np.array(w)
+        if w.sum() <= 0:
+            return None
+        c = self.rng.choice(len(w), p=w / w.sum()); ty, tp = look_at(cam, Ps[c])
+        return self.tid, Ps[c], self.kind, math.hypot(wrap_deg(ty - gy), tp - gp)
+
     def direction_ehb(self, t, frame):
         pol = self.pol; cam = self.cam(t); dt_s = self.dt / 1000.0
         # head: first-order follow of blend(path direction head_d ahead, gaze)
@@ -1014,17 +1046,23 @@ class Gaze:
             cause = "timer"
         elif self.rng.random() < 1.0 - math.exp(-dt_s * pol["r_urg"] * (ue + ud)):
             cause = "turn" if ud >= ue else "recentre"
+        rf = None                                                              # refixation on the same object / surface
+        if cause is None and pol.get("refix") and self.kind in ("object", "scene") and self.rng.random() < 1.0 - math.exp(-dt_s * pol["refix"]):
+            rf = self._refix(t, frame, y, p); cause = "refix" if rf is not None else None
         if cause is None:
             self.gy_prev = y; return y, float(np.clip(p, self.hpitch[t] + PITCH_LIM[0], self.hpitch[t] + PITCH_LIM[1])), False
-        oid, P, _, kind, A = self._ehb_pick(t, frame, y, p, goal=self.onset_goal if cause == "onset" else None,
-                                            step=cause == "onset" and self.onset_step)
+        if rf is not None:
+            oid, P, kind, A = rf; left = max(0.0, self.fdur - age)
+        else:
+            oid, P, _, kind, A = self._ehb_pick(t, frame, y, p, goal=self.onset_goal if cause == "onset" else None,
+                                                step=cause == "onset" and self.onset_step)
         if pol.get("onset"):
             self.onset_pending = False
         if kind == "heading" and cause not in ("limit", "passed", "onset"):   # nothing eligible: keep fixating
             self.fdur = age + self.rng.gamma(4.0, pol["fix_ms"] / 4.0)
             self.gy_prev = y; return y, float(np.clip(p, self.hpitch[t] + PITCH_LIM[0], self.hpitch[t] + PITCH_LIM[1])), False
         y0, p0 = y, p; y, p = look_at(cam, P); self.target, self.tid, self.kind = P, oid, kind; self.fix_t0 = t
-        self.anchor = (y, p, y, p, self.hyaw[t]); self.fdur = self.rng.gamma(4.0, pol["fix_ms"] / 4.0)
+        self.anchor = (y, p, y, p, self.hyaw[t]); self.fdur = left if rf is not None else self.rng.gamma(4.0, pol["fix_ms"] / 4.0)
         self.recent = (self.recent + [oid])[-3:]
         vf = pol.get("shift_dps", 0.0) * dt_s; Am = math.hypot(wrap_deg(y - y0), p - p0)
         if vf > 0 and Am > vf:                                                 # large shift: spread over frames (peak gaze speed)
