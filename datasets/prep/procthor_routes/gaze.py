@@ -353,6 +353,12 @@ def head_p5(pol):
 # hw8m5: combination (one batch each, 300 walks, houses 5-164: m3 land_range fit 2.76 -> 2.53, 20-30 deg shift excess
 # +5.6 / +8.2 -> +3.9 / +6.8; m2 refix held 2.97 -> 2.67): P5 head + land_range + refix 0.5/s
 POLICIES["hw8m5"] = head_p5(dict(POLICIES["hw8m2"], land_range=True))
+# hw8m6 (tjepa-redux gain split, job 3393275: people's gaze lands past the head's displacement on head moves, gain when
+# shifted p50 1.36 / 1.22 / 1.13 for 10-30 / 30-60 / 60+ deg; ours ~1.0: onset targets short of the aim were free, beyond
+# it penalised exp(-excess / lam)): onset / catch-up goal = head movement x people's gain when shifted for its amplitude
+# (replaces onset_over); onset targets weighted by |amplitude - aim amplitude| (symmetric)
+PEOPLE_ONSET_GAIN = ((0, 30, 1.36), (30, 60, 1.22), (60, 1e9, 1.13))
+POLICIES["hw8m6"] = dict(POLICIES["hw8m5"], onset_gain=PEOPLE_ONSET_GAIN, onset_sym=True)
 # round 3 (George 2026-12-15): novel=True: the route is hw8.novel_route (novelty-biased goals on the plan's reachable grid,
 # from the plan's start point) instead of the goalwalks route; walking speed x hw8.SPEED (1.5)
 SEG_CLASSES = ("floor", "wall", "door", "furniture", "other")
@@ -950,6 +956,8 @@ class Gaze:
                 rel *= math.exp(-abs(tp - el0) / pol["el_tau"])
             d = abs(wrap_deg(ty - aim)) / pol["aim_tau"] if hg else abs(wrap_deg(ty - up)) / pol["kappa"]
             Ax = A if goal is None else max(0.0, A - abs(wrap_deg(aim - gy)))   # onset: only the excess over the step
+            if goal is not None and pol.get("onset_sym"):                     # short of the aim costs as much as beyond it
+                Ax = abs(A - abs(wrap_deg(aim - gy)))
             best.append((oid, P, rel * math.exp(-d) * math.exp(-Ax / pol["lam"]), kind, A))
         if best:
             w = np.array([c[2] for c in best]); return best[self.rng.choice(len(best), p=w / w.sum())]
@@ -1040,7 +1048,9 @@ class Gaze:
                 k = t
                 while k + 1 < n and k - t < pol["onset_look"] and wrap_deg(hy[k + 1] - hy[k]) * sd / dt_s >= 0.5 * pol["onset_dps"]:
                     k += 1
-                lim = 0.8 * pol["yaw_lim"]; dH = wrap_deg(hy[k] - hy[t]) * (1.0 + pol.get("onset_over", 0.0))
+                lim = 0.8 * pol["yaw_lim"]; dH = wrap_deg(hy[k] - hy[t])
+                og = next((g for lo, hi, g in pol["onset_gain"] if lo <= abs(dH) < hi), 1.0) if pol.get("onset_gain") else None
+                dH = dH * (og if og is not None else 1.0 + pol.get("onset_over", 0.0))
                 self.onset_goal = hy[t] + float(np.clip(dH, -lim, lim))
                 if pol.get("land_range") and pol.get("shift_dps"):              # eye range where the gaze lands, not now
                     vf = pol["shift_dps"] * dt_s; c = t
