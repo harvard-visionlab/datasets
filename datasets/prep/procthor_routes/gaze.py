@@ -366,6 +366,9 @@ POLICIES["hw8m7"] = dict(POLICIES["hw8m5"], w_floor=3.0)
 # people's gain p50 over all head moves per amplitude bin (v4 N300 reference: 1.06 / 1.14 / 1.09), onset_sym kept
 PEOPLE_GAIN_ALL = ((0, 30, 1.06), (30, 60, 1.14), (60, 1e9, 1.09))
 POLICIES["hw8m8"] = dict(POLICIES["hw8m6"], onset_gain=PEOPLE_GAIN_ALL)
+# diagnostic, not a candidate (tjepa-redux 2026-12-18: m5's head turns more per 40 frames than people's because of the x1.5
+# walking speed; turning per metre matches): m5 at people's walking speed, to show George what the speed choice costs
+POLICIES["hw8m5v1"] = dict(POLICIES["hw8m5"], motion_kw=dict(POLICIES["hw8m5"]["motion_kw"], speed=1.0))
 # round 3 (George 2026-12-15): novel=True: the route is hw8.novel_route (novelty-biased goals on the plan's reachable grid,
 # from the plan's start point) instead of the goalwalks route; walking speed x hw8.SPEED (1.5)
 SEG_CLASSES = ("floor", "wall", "door", "furniture", "other")
