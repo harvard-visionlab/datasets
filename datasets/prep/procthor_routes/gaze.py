@@ -361,6 +361,9 @@ PEOPLE_ONSET_GAIN = ((0, 30, 1.36), (30, 60, 1.22), (60, 1e9, 1.13))
 POLICIES["hw8m6"] = dict(POLICIES["hw8m5"], onset_gain=PEOPLE_ONSET_GAIN, onset_sym=True)
 # m7 (m5 300: walking gaze pitch p50 19.4 vs people 26.3, z -5.3): floor look-ahead preferred, one factor on m5
 POLICIES["hw8m7"] = dict(POLICIES["hw8m5"], w_floor=3.0)
+# m8 (m6 300: gain on 10-30 deg head moves overshot, 1.20 vs people 1.06, z +2.6; > 30 deg shift share +7): onset goal
+# for head moves < 30 deg back to m5's 1.1 (onset_over), people's gain-when-shifted kept for larger moves
+POLICIES["hw8m8"] = dict(POLICIES["hw8m6"], onset_gain=((0, 30, 1.1),) + PEOPLE_ONSET_GAIN[1:])
 # round 3 (George 2026-12-15): novel=True: the route is hw8.novel_route (novelty-biased goals on the plan's reachable grid,
 # from the plan's start point) instead of the goalwalks route; walking speed x hw8.SPEED (1.5)
 SEG_CLASSES = ("floor", "wall", "door", "furniture", "other")
