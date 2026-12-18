@@ -324,6 +324,13 @@ POLICIES["hw8j2"] = dict(POLICIES["hw8j1"], stair_eih=10.0)                     
 # frame from the min-jerk shift duration at shift_dps)
 POLICIES["hw8k1"] = dict(POLICIES["hw8j2"], land_range=True)
 POLICIES["hw8k2"] = dict(POLICIES["hw8k1"], w_floor=1.0)                                         # eye-cam predictability watch
+# 300-walk rounds (George 2026-12-17). Head: round-7 start = round-6 head + pause durations from people's chord-measured
+# pauses <= 5 s (Nymeria; evenly spaced quantiles) x 0.8 (the scorer's chord measure lengthens short holds; median 1.33 s
+# matched, z -0.2 on 300 fresh walks). hw8m1 eye: onset saccade lands beyond the head's end point by 0.1 x the head
+# movement (people's gaze/head gain p50 1.1; j2 300: gain z -2.3 / -3.3 / -3.1 on 10-30 / 30-60 / 60+ deg head moves)
+PAUSE_Q_PEOPLE = (0.09, 0.25, 0.4, 0.5, 0.58, 0.66, 0.74, 0.81, 0.88, 0.96, 1.12, 1.27, 1.43, 1.66, 1.95, 2.22, 2.61, 3.0, 3.54, 4.16, 5.0)
+POLICIES["hw8m0"] = dict(POLICIES["hw8j2"], motion_kw=dict(POLICIES["hw8j2"]["motion_kw"], pause_q=[round(0.8 * q, 3) for q in PAUSE_Q_PEOPLE]))
+POLICIES["hw8m1"] = dict(POLICIES["hw8m0"], onset_over=0.1)
 # round 3 (George 2026-12-15): novel=True: the route is hw8.novel_route (novelty-biased goals on the plan's reachable grid,
 # from the plan's start point) instead of the goalwalks route; walking speed x hw8.SPEED (1.5)
 SEG_CLASSES = ("floor", "wall", "door", "furniture", "other")
