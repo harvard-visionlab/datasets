@@ -28,8 +28,8 @@ goalwalks variant: the goalwalks camera has no separate head, so head_headings =
 (the planned body heading), head_pitches = head_rolls = 0; one frame = gaze.DT_MS = 88.5 ms (0.115 m at 1.3 m/s).
 goalwalks-jit7 / goalwalks-coord7 variants (procthor-goalwalks-gaze-jit7 / -coord7): the goalwalks variant under policy
 jit_a7 (head-locked out-and-back jumps, ~7 deg) / coord_a7 (coordinated eye-head-body gaze, ~7 deg target-to-target).
-goalwalks-hw8v2n / goalwalks-hw8v2n-head variants (procthor-goalwalks-gaze-hw8v2n / procthor-goalwalks-gaze-hw8v2n-head):
-the procthor-goalwalks-objects walk keys (same clip_ids, order, folders, splits) under policy hw8v2n (gaze.py render
+goalwalks-hw8v2nl / goalwalks-hw8v2nl-head variants (procthor-goalwalks-gaze-hw8v2nl / procthor-goalwalks-gaze-hw8v2nl-head):
+the procthor-goalwalks-objects walk keys (same clip_ids, order, folders, splits) under policy hw8v2nL (gaze.py render
 --head-frames: hw8 novelty-biased route from the plan's start, re-timed body path + Nymeria head from hw8.motion, eye under
 the hw8 eye policy). ONE render pass stores both camera views per walk; the eye store's video / headings / pitches are the
 eye camera, the head store's are the head camera; every other field (positions, head_*, body_headings, eye_in_head,
@@ -81,14 +81,14 @@ VARIANTS = {   # dataset, base dataset, base store name, frames per second of si
                              base_store=lambda f: gw_store("objects", f), hz=1000.0 / (0.115 / 1.3 * 1000),
                              same=(("positions", "positions"), ("head_headings", "headings")),
                              source="procthor_routes.gaze render (coord_a7) on procthor-goalwalks plans", policy="coord_a7"),
-    "goalwalks-hw8v2n": dict(dataset="procthor-goalwalks-gaze-hw8v2n", base="procthor-goalwalks-objects",
+    "goalwalks-hw8v2nl": dict(dataset="procthor-goalwalks-gaze-hw8v2nl", base="procthor-goalwalks-objects",
                              base_store=lambda f: gw_store("objects", f), hz=1000.0 / (0.115 / 1.3 * 1000), same=(),
-                             source="procthor_routes.gaze render --head-frames (hw8v2n) on procthor-goalwalks plans; eye camera",
-                             policy="hw8v2n", hw8=True, camera="eye"),
-    "goalwalks-hw8v2n-head": dict(dataset="procthor-goalwalks-gaze-hw8v2n-head", base="procthor-goalwalks-objects",
+                             source="procthor_routes.gaze render --head-frames (hw8v2nL) on procthor-goalwalks plans; eye camera",
+                             policy="hw8v2nL", hw8=True, camera="eye", yaw_lim=46.5),
+    "goalwalks-hw8v2nl-head": dict(dataset="procthor-goalwalks-gaze-hw8v2nl-head", base="procthor-goalwalks-objects",
                                   base_store=lambda f: gw_store("objects", f), hz=1000.0 / (0.115 / 1.3 * 1000), same=(),
-                                  source="procthor_routes.gaze render --head-frames (hw8v2n) on procthor-goalwalks plans; head camera",
-                                  policy="hw8v2n", hw8=True, camera="head", pair="goalwalks-hw8v2n"),
+                                  source="procthor_routes.gaze render --head-frames (hw8v2nL) on procthor-goalwalks plans; head camera",
+                                  policy="hw8v2nL", hw8=True, camera="head", pair="goalwalks-hw8v2nl", yaw_lim=46.5),
 }
 VARIANT = "goalwalks2"; V = VARIANTS[VARIANT]; DATASET = V["dataset"]; CAPTURE_HZ = V["hz"]
 
@@ -160,7 +160,7 @@ def _scan(args) -> dict:
     e_body = ego(d("positions"), d("body_headings"))
     eih = np.degrees(d("eye_in_head")); amp = z["amp_deg"][1:]; causes = z["causes"]
     fix_frames = np.diff(np.r_[z["fix_t"], N_STEPS])
-    over = int((np.abs(eih[:, 0]) > YAW_LIM + 1e-3).sum() + ((eih[:, 1] < PITCH_LIM[0] - 1e-3) | (eih[:, 1] > PITCH_LIM[1] + 1e-3)).sum())
+    over = int((np.abs(eih[:, 0]) > V.get("yaw_lim", YAW_LIM) + 1e-3).sum() + ((eih[:, 1] < PITCH_LIM[0] - 1e-3) | (eih[:, 1] > PITCH_LIM[1] + 1e-3)).sum())
     row = dict(clip_id=clip_id, src_path=str(path), policy=POLICY, fixations=len(z["fix_t"]),
                fix_ms_mean=float(fix_frames.mean() * 1000 / hz), saccade_frames=int(z["saccade"].sum()),
                amp_deg_median=float(np.median(amp)) if len(amp) else 0.0, share_limit_forced=float(np.mean(causes[1:] == "limit")) if len(amp) else 0.0,
