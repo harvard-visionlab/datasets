@@ -388,6 +388,11 @@ POLICIES["hw8n4"] = dict(POLICIES["hw8m5"], shift_dps=250.0, shift_mean=11.0)
 POLICIES["hw8v2m"] = dict(POLICIES["hw8m5"], motion_kw=dict(POLICIES["hw8m5"]["motion_kw"], speed=1.0,
                                                            pause_q=[round(0.26 * q, 3) for q in PAUSE_Q_PEOPLE]))
 POLICIES["hw8v2n"] = dict(POLICIES["hw8v2m"], shift_dps=225.0)
+# v2nL (George 2026-12-18): hard oculomotor range. v2n's eye fell up to 180 deg behind fast head turns (capped shifts);
+# eih_lim = people's eye-in-head yaw range in Nymeria: p99.9 of |wrap(gaze yaw - head yaw)| over walking frames with valid
+# gaze and |gaze pitch| < 40 deg (steeper gaze makes yaw ill-defined: the raw tail to 180 deg is that artefact; the 3-D
+# gaze-head angle p99.9 is 50 deg) = 46.5 deg. Beyond it the eye is carried with the head; shift_dps cap unchanged.
+POLICIES["hw8v2nL"] = dict(POLICIES["hw8v2n"], eih_lim=46.5)
 # round 3 (George 2026-12-15): novel=True: the route is hw8.novel_route (novelty-biased goals on the plan's reachable grid,
 # from the plan's start point) instead of the goalwalks route; walking speed x hw8.SPEED (1.5)
 SEG_CLASSES = ("floor", "wall", "door", "furniture", "other")
@@ -1157,10 +1162,28 @@ class Gaze:
             return self.hyaw[t] + fy + s_ * (ty - fy), self.hpitch[t] + fp + s_ * (tp - fp), True
         return self.hyaw[t] + self.joff[0], self.hpitch[t] + self.joff[1], False
 
+    def _eih_limit(self, t, y, p, s):
+        """Oculomotor range (eih_lim, deg yaw): beyond it the eye is carried with the head at the limit. A gaze shift in
+        progress continues from the carried position toward its target, re-timed under the same peak-speed limit."""
+        lim = self.pol["eih_lim"]; d = wrap_deg(y - self.hyaw[t])
+        if abs(d) <= lim:
+            return y, p, s
+        y = self.hyaw[t] + math.copysign(lim, d); self.gy_prev = y
+        tr = getattr(self, "transit", None)
+        if tr is not None:
+            ly, lp = look_at(self.cam(t), self.target); vf = self.pol.get("shift_dps", 0.0) * self.dt / 1000.0
+            Am = math.hypot(wrap_deg(ly - y), lp - p); d_ = max(1, int(math.ceil(Am / vf))) if vf > 0 else 1
+            while vf > 0 and Am * max(min_jerk((i + 1) / d_) - min_jerk(i / d_) for i in range(d_)) > vf:
+                d_ += 1
+            tr.update(y0=y, p0=p, k=0, d=d_)
+        return y, p, s
+
     def direction(self, t, frame):
         """Gaze (yaw, pitch) for frame t, given the last rendered eye frame (None at t = 0)."""
         if self.pol.get("ehb"):
             out = self.direction_ehb(t, frame)
+            if t and self.pol.get("eih_lim"):
+                out = self._eih_limit(t, *out)
             if t:
                 self.gy_hist.append(out[0]); self.gp_hist.append(out[1])
             return out
