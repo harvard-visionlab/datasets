@@ -28,6 +28,14 @@ goalwalks variant: the goalwalks camera has no separate head, so head_headings =
 (the planned body heading), head_pitches = head_rolls = 0; one frame = gaze.DT_MS = 88.5 ms (0.115 m at 1.3 m/s).
 goalwalks-jit7 / goalwalks-coord7 variants (procthor-goalwalks-gaze-jit7 / -coord7): the goalwalks variant under policy
 jit_a7 (head-locked out-and-back jumps, ~7 deg) / coord_a7 (coordinated eye-head-body gaze, ~7 deg target-to-target).
+goalwalks-hw8v2n / goalwalks-hw8v2n-head variants (procthor-goalwalks-gaze-hw8v2n / procthor-goalwalks-gaze-hw8v2n-head):
+the procthor-goalwalks-objects walk keys (same clip_ids, order, folders, splits) under policy hw8v2n (gaze.py render
+--head-frames: hw8 novelty-biased route from the plan's start, re-timed body path + Nymeria head from hw8.motion, eye under
+the hw8 eye policy). ONE render pass stores both camera views per walk; the eye store's video / headings / pitches are the
+eye camera, the head store's are the head camera; every other field (positions, head_*, body_headings, eye_in_head,
+saccade, fixation_idx) is identical in both. Body path and head are hw8's own, so positions / head fields are NOT the base
+dataset's (verify checks clip_ids / order against the base and, for the head store, all non-camera fields against the
+eye store). head_rolls = 0 (hw8 head has no roll).
 """
 from __future__ import annotations
 
@@ -73,6 +81,14 @@ VARIANTS = {   # dataset, base dataset, base store name, frames per second of si
                              base_store=lambda f: gw_store("objects", f), hz=1000.0 / (0.115 / 1.3 * 1000),
                              same=(("positions", "positions"), ("head_headings", "headings")),
                              source="procthor_routes.gaze render (coord_a7) on procthor-goalwalks plans", policy="coord_a7"),
+    "goalwalks-hw8v2n": dict(dataset="procthor-goalwalks-gaze-hw8v2n", base="procthor-goalwalks-objects",
+                             base_store=lambda f: gw_store("objects", f), hz=1000.0 / (0.115 / 1.3 * 1000), same=(),
+                             source="procthor_routes.gaze render --head-frames (hw8v2n) on procthor-goalwalks plans; eye camera",
+                             policy="hw8v2n", hw8=True, camera="eye"),
+    "goalwalks-hw8v2n-head": dict(dataset="procthor-goalwalks-gaze-hw8v2n-head", base="procthor-goalwalks-objects",
+                                  base_store=lambda f: gw_store("objects", f), hz=1000.0 / (0.115 / 1.3 * 1000), same=(),
+                                  source="procthor_routes.gaze render --head-frames (hw8v2n) on procthor-goalwalks plans; head camera",
+                                  policy="hw8v2n", hw8=True, camera="head", pair="goalwalks-hw8v2n"),
 }
 VARIANT = "goalwalks2"; V = VARIANTS[VARIANT]; DATASET = V["dataset"]; CAPTURE_HZ = V["hz"]
 
@@ -90,6 +106,11 @@ def store_name(folder: str) -> str:
     return f"{DATASET}-h264-160x120-{folder}"
 
 
+def cam_key() -> str:
+    """npz array holding this store's video: 'eye' (eye camera) or 'head' (hw8 --head-frames head camera)."""
+    return V.get("camera", "eye")
+
+
 def wrap(a):
     return (a + np.pi) % (2 * np.pi) - np.pi
 
@@ -97,7 +118,11 @@ def wrap(a):
 def fields_of(z) -> dict[str, np.ndarray]:
     """Record arrays (float32 etc.) from a render2 npz (goalwalks2) or a render npz (goalwalks: no travel_u / cam_h)."""
     from .thor import to_habitat
-    if "cam_h" in z:
+    if V.get("hw8"):                                                      # hw8 render: re-timed path, hw8 head, no roll
+        cam_h = np.array([to_habitat(x, zz, q)[2] for (x, zz), q in zip(z["pos_u"], z["yaw_deg"])]).astype(np.float32)
+        head_h = z["head_h"].astype(np.float32); body = z["body_h"]
+        hp = np.radians(z["head_pitch_deg"]).astype(np.float32); roll = np.zeros(N_STEPS, np.float32)
+    elif "cam_h" in z:
         body = np.array([to_habitat(x, zz, math.degrees(q))[2] for (x, zz), q in zip(z["pos_u"], z["travel_u"])])
         cam_h = z["cam_h"].astype(np.float32); head_h = z["head_h"].astype(np.float32)
         hp = z["pitch"].astype(np.float32); roll = z["roll"].astype(np.float32)
@@ -110,6 +135,8 @@ def fields_of(z) -> dict[str, np.ndarray]:
     out = {"positions": z["pos_h"].astype(np.float32), "headings": cam_h, "pitches": pitch, "head_headings": head_h,
            "head_pitches": hp, "head_rolls": roll, "body_headings": np.asarray(body).astype(np.float32),
            "eye_in_head": eih, "saccade": z["saccade"].astype(bool), "fixation_idx": z["fix_idx"].astype(np.int16)}
+    if cam_key() == "head":                                               # head store: the camera is the head
+        out["headings"], out["pitches"] = head_h, hp
     if V.get("extra"):
         tk = z["target_kind"].astype(str); code = {k: i for i, k in enumerate(NAV_KINDS)}
         bad = set(tk) - set(code)
@@ -123,7 +150,7 @@ def fields_of(z) -> dict[str, np.ndarray]:
 def _scan(args) -> dict:
     clip_id, path, folder, hz, variant = args
     use(variant)
-    z = np.load(path); rgb = z["eye"]
+    z = np.load(path); rgb = z[cam_key()]
     if rgb.shape != (N_STEPS, H, W, 3):
         raise ValueError(f"{path}: {rgb.shape}")
     f = fields_of(z); x = rgb.reshape(-1, 3).astype(np.float64) / 255.0
@@ -223,7 +250,7 @@ class Source:
     def __getitem__(self, i: int) -> dict:
         if VARIANT != self.variant:
             use(self.variant)
-        z = np.load(self.paths[i]); fr = z["eye"]
+        z = np.load(self.paths[i]); fr = z[cam_key()]
         if fr.shape != (N_STEPS, H, W, 3):
             raise ValueError(f"{self.paths[i]}: {fr.shape}")
         return {"video": encode_walk(fr), **fields_of(z), "fps": float(FPS), "num_frames": N_STEPS, "duration_s": N_STEPS / FPS}
@@ -292,6 +319,16 @@ def cmd_verify(a) -> int:
                 return f"record {i}: {k} differs from {V['base']} {k2}"
         return None
 
+    if V.get("pair"):                                                     # head store: same walks as the eye store
+        pv = VARIANTS[V["pair"]]; ps_ = a.store_root / f"{pv['dataset']}-h264-160x120-{a.folder}"
+        eye = OptimizedCache.load(ps_, verbose=False)
+        if pd.read_parquet(ps_ / "records.parquet")["clip_id"].tolist() != rec["clip_id"].tolist():
+            fails.append(f"clip_ids / order differ from {ps_.name}")
+        cam_fields = {"video", "headings", "pitches"}
+        for i in range(len(rec)):
+            bad = [k for k in ARRAYS if k not in cam_fields and read(cache, k, i)["data"][0].tobytes() != read(eye, k, i)["data"][0].tobytes()]
+            if bad:
+                fails.append(f"record {i}: {bad} differ from {ps_.name}"); break
     with ThreadPoolExecutor(a.threads) as ex:
         fails += [r for r in ex.map(one, range(len(rec))) if r][:10]
     rng = np.random.default_rng(0); pick = rng.choice(len(rec), min(a.windows, len(rec)), replace=False)
@@ -300,7 +337,7 @@ def cmd_verify(a) -> int:
     def win(args):
         i, s0 = args
         got = VideoDecoder(blob(i), seek_mode="exact").get_frames_in_range(int(s0), int(s0) + LEN_WINDOW).data.permute(0, 2, 3, 1).numpy()
-        return _psnr(got, np.load(rec["src_path"][i])["eye"][s0:s0 + LEN_WINDOW])
+        return _psnr(got, np.load(rec["src_path"][i])[cam_key()][s0:s0 + LEN_WINDOW])
 
     with ThreadPoolExecutor(a.threads) as ex:
         ps = np.array(list(ex.map(win, zip(pick, starts))))
