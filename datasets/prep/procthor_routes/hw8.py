@@ -466,8 +466,19 @@ def gait_sway(pos, ref, s, rng, g):
     r = np.radians(ref); return lat, np.stack([np.cos(r), -np.sin(r)], -1)    # right of yaw atan2(dx, dz): (cos, -sin)
 
 
+def footprint(pos, reach, tol):
+    """Positions moved onto the reachable footprint: the union of discs of radius tol around the grid nodes. A point
+    farther than tol from every node goes to the nearest point of that union (along the line to its nearest node: the
+    nearest disc is the nearest node's). Points inside are unchanged."""
+    pos = np.asarray(pos, float); R = np.asarray(reach, float)[:, :2]; i = np.empty(len(pos), int)   # numpy (no scipy in
+    for c in np.array_split(np.arange(len(pos)), max(1, len(pos) // 200)):                         # the gate venv)
+        i[c] = ((R[None] - pos[c, None]) ** 2).sum(-1).argmin(1)
+    q = R[i]; d = np.hypot(*(pos - q).T)
+    k = np.where(d > tol, tol / np.maximum(d, 1e-12), 1.0); return q + (pos - q) * k[:, None]
+
+
 def motion(variant, plan_pos, goal_frames, N, lib, rng, plan_rooms=None, objects=None, obj_rooms=None, speed=SPEED, head_wn=None, head_zeta=1.0, part_wn=None, sm=None, tau=0.7,
-           route_smooth=0.3, pauses=False, recenter=None, gait=None, w_cost=None, pause_q=None):
+           route_smooth=0.3, pauses=False, recenter=None, gait=None, w_cost=None, pause_q=None, reach=None, reach_tol=None):
     """Re-timed body path and head for one walk. variant 'replay' | 'sm'. plan_pos [M, 2] (x_u, z_u); goal_frames
     (plan frame indices, >= 0); plan_rooms [M] room per plan frame; objects [k, 3] (x_u, z_u, y) with obj_rooms [k].
     Returns dict pos_u [N, 2], travel_deg [N], head_yaw_deg [N], head_pitch_deg [N], state [N] (moving / pause /
@@ -475,7 +486,9 @@ def motion(variant, plan_pos, goal_frames, N, lib, rng, plan_rooms=None, objects
     Rule options (George 2026-12-16, off by default): route_smooth (m, corner cutting; rule 2), pauses (replay pause
     durations; rule 3), recenter (replay discrete re-centering; rule 5), gait (dict, head/camera sway; rule 1); hw8s fast
     head shifts via sm p_fast / fast_k (rule 4). w_cost: replay window-cost overrides (W_COST keys, e.g. spont: the
-    penalty on spontaneous pauses; 0 lets them occur at the library rate). pause_q: replay pause-duration quantiles."""
+    penalty on spontaneous pauses; 0 lets them occur at the library rate). pause_q: replay pause-duration quantiles.
+    reach_tol (m, with reach [K, 2+]): keep the camera within reach_tol of a reachable-grid node (George 2026-12-20, depth
+    option b: the sway and corner cutting may not leave the footprint the agent can stand on; see footprint())."""
     R = Route(plan_pos, smooth=route_smooth); gf = np.asarray(goal_frames, int); stops = R.s_of(R.s_plan[gf]); lib = scaled(lib, speed)
     if variant == "replay":
         s, off, hp, src, dh = replay(R, stops, N, lib, rng, w=dict(W_COST, **(w_cost or {})), pauses=pauses, pause_q=pause_q); pos = R.at(s); ref = travel_ref(pos)
@@ -513,4 +526,6 @@ def motion(variant, plan_pos, goal_frames, N, lib, rng, plan_rooms=None, objects
     gfn = np.array([int(np.argmax(s >= x - 1e-6)) if (s >= x - 1e-6).any() else N for x in stops], int)
     if gait is not None:                                                       # rule 1: sway the head/camera position only
         lat, nrm = gait_sway(pos, ref, s, rng, gait); pos = pos + lat[:, None] * nrm
+    if reach_tol is not None:
+        pos = footprint(pos, reach, reach_tol)
     return dict(pos_u=pos, travel_deg=ref, head_yaw_deg=hy, head_pitch_deg=hp, state=state, goal_frames=gfn, s=s, src=src)

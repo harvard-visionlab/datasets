@@ -26,6 +26,11 @@ DT = 0.115 / 1.3                    # s per frame
 PEOPLE = dict(head_yaw_step=60.8, head_pitch_step=32.9, travel_step_moving=60.1, speed=3.78)
 REACH_TOL = 0.18                    # m: half the 0.25 m reachable-grid diagonal (a point farther from every node is off the grid)
 DEPTH_MIN = 0.1                     # m: nearest surface; closer = camera inside / through geometry (head radius ~0.1 m)
+NEAR_CLIP = 0.01                    # m: the AI2-THOR camera's near plane (Ld s300: 7-11 frames per camera at exactly 0.0100)
+# George 2026-12-20 (depth option b): frames < DEPTH_MIN are gated as a share of all frames, at or below the goalwalks
+# plan routes' own level (jit7 depth probe: 144 of 150000 frames), and no frame may reach the near plane (the camera
+# cuts into geometry there and sees through it).
+DEPTH_SHARE_MAX = 144 / 150000
 SAC_RUN_MAX = 17                    # frames: a 180 deg shift at the 225 deg/s cap (min-jerk) takes 17 frames
 EIH_PIN = 46.4                      # deg: at the eye limit
 
@@ -105,7 +110,9 @@ def render_checks(z, pol, rgb=None, view="eye") -> dict:
                eih_pitch_min=float(eihp.min()), eih_pitch_max=float(eihp.max()), eih0=float(abs(eih[0]) + abs(eihp[0])))
     for k in ("eye_depth_min", "head_depth_min"):
         if k in z:
-            out[k] = float(np.min(z[k]))
+            d = np.asarray(z[k], float); c = k.split("_")[0]
+            out[k] = float(d.min()); out[f"{c}_depth_lt"] = int((d < DEPTH_MIN).sum()); out[f"{c}_depth_clip"] = int((d <= NEAR_CLIP + 1e-4).sum())
+            out[f"{c}_frames"] = len(d)
     if pol.get("transit_eih"):                                                 # exact: eye-in-head step within one shift <= vf
         mid = sac[1:] & sac[:-1] & (fi[1:] == fi[:-1]); st = np.hypot(wrap(np.diff(eih)), np.diff(eihp))
         out["shift_step_excess"] = float(max(0.0, (st[mid] - vf).max())) if mid.any() else 0.0
@@ -119,9 +126,9 @@ def render_checks(z, pol, rgb=None, view="eye") -> dict:
                 head_pitch_step=(out["head_pitch_step"], PEOPLE["head_pitch_step"]), eye_snaps=(out["eye_snaps"], 0),
                 sac_run=(out["sac_run"], SAC_RUN_MAX), eih_yaw_abs=(out["eih_yaw_abs"], lim + 1e-3),
                 eih_pitch_min=(-out["eih_pitch_min"], 20.0 + 1e-3), eih_pitch_max=(out["eih_pitch_max"], 50.0 + 1e-3), eih0=(out["eih0"], 1e-3))
-    for k in ("eye_depth_min", "head_depth_min"):
+    for k in ("eye_depth_clip", "head_depth_clip"):
         if k in out:
-            lims[k] = (-out[k], -DEPTH_MIN)
+            lims[k] = (out[k], 0)
     for k in ("dup_frames", "flat_frames"):
         if k in out:
             lims[k] = (out[k], 0)
@@ -227,8 +234,13 @@ def main(argv=None) -> int:
         print(f"  {c:20s} {num[c].max():10.3f}  {num[c].quantile(0.99):10.3f}")
     bad = df[df["violations"] != ""]
     vc = pd.Series([v for s in bad["violations"] for v in s.split(",")]).value_counts().to_dict() if len(bad) else {}
-    print(f"GATE {a.cmd} {'PASS' if bad.empty else 'FAIL'}: {len(bad)} walks with violations {vc}", flush=True)
-    return 0 if bad.empty else 1
+    ok = bad.empty
+    for c in ("eye", "head"):                                                  # depth: share of all frames (DEPTH_SHARE_MAX)
+        if f"{c}_depth_lt" in df:
+            sh = df[f"{c}_depth_lt"].sum() / df[f"{c}_frames"].sum(); ok &= bool(sh <= DEPTH_SHARE_MAX)
+            print(f"GATE {a.cmd} {c} depth share < {DEPTH_MIN} m: {sh:.5f} (max {DEPTH_SHARE_MAX:.5f}) {'PASS' if sh <= DEPTH_SHARE_MAX else 'FAIL'}", flush=True)
+    print(f"GATE {a.cmd} {'PASS' if ok else 'FAIL'}: {len(bad)} walks with violations {vc}", flush=True)
+    return 0 if ok else 1
 
 
 if __name__ == "__main__":

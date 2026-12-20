@@ -423,6 +423,11 @@ POLICIES["hw8v2nLd4"] = dict(POLICIES["hw8v2nLd2"], limit_land=True)
 # hw8v2nLd = Ld2 (16 worst v2nLc search houses, 32 walks: saccade runs > 17 frames 17 -> 0, max 41 -> 15, no eye snaps,
 # eye pinned at the limit <= 4 frames; Ld1 2 walks + 1 snap, Ld4 6 walks).
 POLICIES["hw8v2nLd"] = dict(POLICIES["hw8v2nLd2"])
+# hw8v2nLe = Ld + (George 2026-12-20, depth option b) the camera stays on the reachable footprint: within 0.176 m
+# (half the 0.25 m grid diagonal) of a reachable node (hw8.footprint after the sway and corner cutting; Ld s300: 93 / 103
+# of 320 walks with a frame < 0.1 m from a surface) + refix_land (refixation targets checked after landing, as pick_land).
+POLICIES["hw8v2nLe"] = dict(POLICIES["hw8v2nLd"], refix_land=True,
+                            motion_kw=dict(POLICIES["hw8v2nLd"]["motion_kw"], reach_tol=0.176))
 # round 3 (George 2026-12-15): novel=True: the route is hw8.novel_route (novelty-biased goals on the plan's reachable grid,
 # from the plan's start point) instead of the goalwalks route; walking speed x hw8.SPEED (1.5)
 SEG_CLASSES = ("floor", "wall", "door", "furniture", "other")
@@ -1054,7 +1059,10 @@ class Gaze:
         for P in Ps:
             ty, tp = look_at(cam, P); A = math.hypot(wrap_deg(ty - gy), tp - gp)
             dens = next((sh / (hi - lo) for lo, hi, sh in pol["refix_amp"] if lo <= A < hi), 0.0)
-            w.append(dens / A if A >= 0.5 and self.ok(t, P) else 0.0)          # / A: pixels at amplitude A grow ~ A
+            ok = A >= 0.5 and dens > 0 and self.ok(t, P)
+            if ok and pol.get("refix_land"):                                   # as pick_land: fixatable after landing
+                ok = self.ok(min(self._land_t(t, P, gy, gp) + 1, len(self.pos) - 1), P)
+            w.append(dens / A if ok else 0.0)                                  # / A: pixels at amplitude A grow ~ A
         w = np.array(w)
         if w.sum() <= 0:
             return None
@@ -1557,9 +1565,12 @@ def hw8_poses(house, plan_pos, plan_gf, split, hi, seed, pname, L, N=None, plan_
     objs = np.array([[o["position"]["x"], o["position"]["z"], o["position"]["y"]] for o in house.get("objects", [])], float).reshape(-1, 3)
     if P.get("lib_yaw_max"):                                                   # drop windows with non-human yaw steps
         L = hw8.clean_library(L, P["lib_yaw_max"])
+    mk = dict(P.get("motion_kw", {}))
+    if mk.get("reach_tol") is not None:                                        # footprint: the plan's reachable grid
+        mk["reach"] = np.load(Path(plan_dir) / "reach.npy")
     m = hw8.motion(P["hw8"], plan_pos, plan_gf, N, L, walk_rng(split, hi, seed, rn + ":motion"),
                    rooms_of(plan_pos, house), objs, rooms_of(objs[:, :2], house) if len(objs) else None,
-                   head_wn=P.get("head_wn"), part_wn=P.get("part_wn"), sm=P.get("sm"), **P.get("motion_kw", {}))
+                   head_wn=P.get("head_wn"), part_wn=P.get("part_wn"), sm=P.get("sm"), **mk)
     hb = np.array([thor.to_habitat(x, zz, q) for (x, zz), q in zip(m["pos_u"], m["head_yaw_deg"])])
     m["pos_h"], m["head_h"] = hb[:, :2], hb[:, 2]
     return m, plan_pos, plan_gf

@@ -166,3 +166,17 @@ def test_lead_goal_ahead_of_head_in_sustained_turn():
         goal = g._lead_goal(t, hy[t] - 40.0, 1)                               # eye 40 deg behind the head
         c = t + int(np.ceil(1.875 * (40.0 + lim) / vf)) - 1                   # where it lands (eye-in-head timing)
         assert abs(w(goal - hy[c]) - lim) < 1e-6 and w(hy[c] - hy[t]) * w(goal - hy[t]) >= 0, (t, goal)
+
+
+def test_footprint_projection():
+    """hw8v2nLe (depth option b): positions farther than tol from every reachable node go to the nearest point of the
+    footprint (union of tol discs); positions inside are unchanged."""
+    from datasets.prep.procthor_routes import hw8
+    g = np.arange(0, 2.01, 0.25); reach = np.array([(x, z) for x in g for z in g])
+    pos = np.array([[0.6, 0.6], [1.0, 1.0], [-0.5, 1.0], [2.3, 2.3], [1.13, -0.3]])
+    out = hw8.footprint(pos, reach, 0.176)
+    d = np.sqrt(((out[:, None] - reach[None]) ** 2).sum(-1)).min(1)
+    assert (d <= 0.176 + 1e-9).all() and np.allclose(out[:2], pos[:2])
+    assert np.allclose(out[2], [-0.176, 1.0]) and np.allclose(out[3], [2.0 + 0.176 / np.sqrt(2)] * 2)
+    from datasets.prep.procthor_routes import gaze
+    assert gaze.POLICIES["hw8v2nLe"]["motion_kw"]["reach_tol"] == 0.176 and gaze.POLICIES["hw8v2nLe"]["refix_land"]

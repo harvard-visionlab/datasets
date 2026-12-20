@@ -29,7 +29,7 @@ def test_planted_render_defects_are_caught():
              "eye_snaps": lambda z: z["yaw_deg"].__setitem__(100, z["yaw_deg"][100] + 80),
              "sac_run": lambda z: z["saccade"].__setitem__(slice(50, 80), True),
              "nonfinite": lambda z: z["pitch_deg"].__setitem__(5, np.nan),
-             "eye_depth_min": lambda z: z["eye_depth_min"].__setitem__(7, 0.02),
+             "eye_depth_clip": lambda z: z["eye_depth_min"].__setitem__(7, 0.01),
              "eih_yaw_abs": lambda z: z["yaw_deg"].__setitem__(slice(60, 64), z["head_yaw_deg"][60:64] + 50)}
     for k, plant in cases.items():
         z = _fix0(_walk()); plant(z)
@@ -59,3 +59,9 @@ def test_shift_step_gate_v2nld():
     z = _fix0(_walk()); assert "shift_step_excess" not in G.render_checks(z, P)["violations"]
     z["yaw_deg"][101] = z["yaw_deg"][100] + (z["head_yaw_deg"][101] - z["head_yaw_deg"][100]) + vf + 3.0   # frames 100-102: one shift
     assert "shift_step_excess" in G.render_checks(z, P)["violations"].split(",")
+
+
+def test_depth_share_not_per_walk():
+    """George 2026-12-20: a frame < 0.1 m (above the near plane) is counted for the share gate, not a walk violation."""
+    z = _fix0(_walk()); z["eye_depth_min"][7] = 0.05; out = G.render_checks(z, POL)
+    assert out["violations"] == "" and out["eye_depth_lt"] == 1 and out["eye_depth_clip"] == 0 and out["eye_frames"] == len(z["eye_depth_min"])
