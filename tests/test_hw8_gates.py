@@ -27,7 +27,7 @@ def test_clean_walk_passes():
 def test_planted_render_defects_are_caught():
     cases = {"head_yaw_step": lambda z: z["head_yaw_deg"].__setitem__(slice(100, None), z["head_yaw_deg"][100:] + 90),
              "eye_snaps": lambda z: z["yaw_deg"].__setitem__(100, z["yaw_deg"][100] + 80),
-             "sac_run": lambda z: z["saccade"].__setitem__(slice(50, 80), True),
+             "shift_run": lambda z: z["yaw_deg"].__setitem__(slice(50, None), z["yaw_deg"][50:] + 8.0 * np.minimum(np.arange(1, len(z["yaw_deg"]) - 49), 16)),
              "nonfinite": lambda z: z["pitch_deg"].__setitem__(5, np.nan),
              "eye_depth_clip": lambda z: z["eye_depth_min"].__setitem__(7, 0.01),
              "eih_yaw_abs": lambda z: z["yaw_deg"].__setitem__(slice(60, 64), z["head_yaw_deg"][60:64] + 50)}
@@ -65,3 +65,11 @@ def test_depth_share_not_per_walk():
     """George 2026-12-20: a frame < 0.1 m (above the near plane) is counted for the share gate, not a walk violation."""
     z = _fix0(_walk()); z["eye_depth_min"][7] = 0.05; out = G.render_checks(z, POL)
     assert out["violations"] == "" and out["eye_depth_lt"] == 1 and out["eye_depth_clip"] == 0 and out["eye_frames"] == len(z["eye_depth_min"])
+
+
+def test_shift_run_people_definition():
+    """shift_run: frame pairs > 60 deg/s; 15 pairs pass (people's max), 16 fail; a run touching |pitch| >= 40 is not clean."""
+    n = 100; y = np.zeros(n); p = np.zeros(n)
+    y[20:] += 8.0 * np.minimum(np.arange(1, n - 19), 15); assert G.shift_run(y, p) == 15
+    y2 = np.zeros(n); y2[20:] += 8.0 * np.minimum(np.arange(1, n - 19), 16); assert G.shift_run(y2, p) == 16
+    p2 = p.copy(); p2[19] = 45.0; assert G.shift_run(y2, p2) == 0

@@ -31,7 +31,13 @@ NEAR_CLIP = 0.01                    # m: the AI2-THOR camera's near plane (Ld s3
 # plan routes' own level (jit7 depth probe: 144 of 150000 frames), and no frame may reach the near plane (the camera
 # cuts into geometry there and sees through it).
 DEPTH_SHARE_MAX = 144 / 150000
-SAC_RUN_MAX = 17                    # frames: a 180 deg shift at the 225 deg/s cap (min-jerk) takes 17 frames
+SAC_RUN_MAX = 17                    # frames: a 180 deg shift at the 225 deg/s cap (min-jerk) takes 17 frames (reported only)
+# George 2026-12-20: gaze-shift runs gated at people's limit. shift_run = longest run of frame pairs with 3-D gaze rotation
+# > SHIFT_VEL, defined as for people (tjepa scorecard SHIFT_VEL): only pairs whose frames have |gaze pitch| < 40 deg, the
+# run flanked on both sides by such non-shift pairs. Nymeria (411 recordings, gaze_ok, |pitch| < 40, not long_still;
+# 225536 runs): max 15 frames (p99.9 7; turnarounds, a head step >= 20 deg/frame: p99.9 12.3, max 15).
+SHIFT_VEL = 60.0                    # deg/s
+SHIFT_RUN_MAX = 15                  # frames: people's clean maximum
 EIH_PIN = 46.4                      # deg: at the eye limit
 
 
@@ -89,6 +95,14 @@ def rot3d(y, p):
     v = _dirs(y, p); return np.degrees(np.arccos(np.clip((v[1:] * v[:-1]).sum(-1), -1, 1)))
 
 
+def shift_run(y, p):
+    """Longest clean gaze-shift run (frame pairs), as measured on people (SHIFT_RUN_MAX)."""
+    sp = rot3d(y, p) / DT; v = np.abs(np.asarray(p, float)) < 40; ok = v[1:] & v[:-1] & np.isfinite(sp); fast = ok & (sp > SHIFT_VEL)
+    s, ln = runs(fast); e = s + ln
+    keep = [l for a, b, l in zip(s, e, ln) if a > 0 and b < len(fast) and ok[a - 1] and ok[b]]
+    return int(max(keep)) if keep else 0
+
+
 def render_checks(z, pol, rgb=None, view="eye") -> dict:
     """z: a render npz (gaze.run_hw8 arrays). rgb: the stored camera's frames (view "eye" / "head") for the duplicate-frame
     check (optional): identical consecutive frames while that camera moved."""
@@ -106,7 +120,7 @@ def render_checks(z, pol, rgb=None, view="eye") -> dict:
                head_yaw_step=float(dh.max()), head_pitch_step=float(np.abs(np.diff(hp)).max()),
                eye_rot3d=float(rot3d(ey, ep).max()), head_rot3d=float(rot3d(hy, hp).max()),
                eye_step_excess=float(max(0.0, excess.max())), eye_snaps=int((excess > 0).sum()),
-               sac_run=longest(sac), pin_run=longest(np.abs(eih) >= EIH_PIN), eih_yaw_abs=float(np.abs(eih).max()),
+               sac_run=longest(sac), shift_run=shift_run(ey, ep), pin_run=longest(np.abs(eih) >= EIH_PIN), eih_yaw_abs=float(np.abs(eih).max()),
                eih_pitch_min=float(eihp.min()), eih_pitch_max=float(eihp.max()), eih0=float(abs(eih[0]) + abs(eihp[0])))
     for k in ("eye_depth_min", "head_depth_min"):
         if k in z:
@@ -124,7 +138,7 @@ def render_checks(z, pol, rgb=None, view="eye") -> dict:
     lim = pol.get("eih_lim", 40.0)
     lims = dict(nonfinite=(out["nonfinite"], 0), head_yaw_step=(out["head_yaw_step"], PEOPLE["head_yaw_step"]),
                 head_pitch_step=(out["head_pitch_step"], PEOPLE["head_pitch_step"]), eye_snaps=(out["eye_snaps"], 0),
-                sac_run=(out["sac_run"], SAC_RUN_MAX), eih_yaw_abs=(out["eih_yaw_abs"], lim + 1e-3),
+                shift_run=(out["shift_run"], SHIFT_RUN_MAX), eih_yaw_abs=(out["eih_yaw_abs"], lim + 1e-3),
                 eih_pitch_min=(-out["eih_pitch_min"], 20.0 + 1e-3), eih_pitch_max=(out["eih_pitch_max"], 50.0 + 1e-3), eih0=(out["eih0"], 1e-3))
     for k in ("eye_depth_clip", "head_depth_clip"):
         if k in out:
