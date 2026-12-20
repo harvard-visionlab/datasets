@@ -420,6 +420,9 @@ POLICIES["hw8v2nLd2"] = dict(POLICIES["hw8v2nLd1"], transit_eih=True)
 # the frame where it lands (_lead_goal), so the head turns through the fixation. Ld2/Ld4 also hold a 1-frame
 # eye-in-head shift from where the eye stopped (the Ld2 worst-house render predates that).
 POLICIES["hw8v2nLd4"] = dict(POLICIES["hw8v2nLd2"], limit_land=True)
+# hw8v2nLd = Ld2 (16 worst v2nLc search houses, 32 walks: saccade runs > 17 frames 17 -> 0, max 41 -> 15, no eye snaps,
+# eye pinned at the limit <= 4 frames; Ld1 2 walks + 1 snap, Ld4 6 walks).
+POLICIES["hw8v2nLd"] = dict(POLICIES["hw8v2nLd2"])
 # round 3 (George 2026-12-15): novel=True: the route is hw8.novel_route (novelty-biased goals on the plan's reachable grid,
 # from the plan's start point) instead of the goalwalks route; walking speed x hw8.SPEED (1.5)
 SEG_CLASSES = ("floor", "wall", "door", "furniture", "other")
