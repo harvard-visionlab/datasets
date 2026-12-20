@@ -506,6 +506,11 @@ def footprint_dist(pos, reach):
     return d
 
 
+FP_MARGIN = 0.0125                  # m: the route and sway aim this far inside reach_tol; sway_scale checks shares in 0.1
+                                    # steps and its smoothed share falls between them (Le s300 pose: the final
+                                    # footprint() moved frames up to 1.03 cm without it), so the jump-prone safety net idles
+
+
 def route_footprint(R, reach, tol, k=6):
     """The corner-cut route kept on the footprint without jumps: each dense sample moves from the uncut plan path
     (R.pos0, on the grid) towards its corner-cut point (R.pos) by the largest share that stays on the footprint, smoothed
@@ -541,7 +546,7 @@ def motion(variant, plan_pos, goal_frames, N, lib, rng, plan_rooms=None, objects
     footprint(), route_footprint(), sway_scale()); the returned fp_moved is how far the final safety footprint() moved."""
     R = Route(plan_pos, smooth=route_smooth)
     if reach_tol is not None:                                                  # the route on the footprint (its own arc
-        R.on_footprint(route_footprint(R, reach, reach_tol))                   # length: speeds stay the walker's)
+        R.on_footprint(route_footprint(R, reach, reach_tol - FP_MARGIN))       # length: speeds stay the walker's)
     gf = np.asarray(goal_frames, int); stops = R.s_of(R.s_plan[gf]); lib = scaled(lib, speed)
     if variant == "replay":
         s, off, hp, src, dh = replay(R, stops, N, lib, rng, w=dict(W_COST, **(w_cost or {})), pauses=pauses, pause_q=pause_q); pos = R.at(s); ref = travel_ref(pos)
@@ -580,7 +585,7 @@ def motion(variant, plan_pos, goal_frames, N, lib, rng, plan_rooms=None, objects
     if gait is not None:                                                       # rule 1: sway the head/camera position only
         lat, nrm = gait_sway(pos, ref, s, rng, gait); off = lat[:, None] * nrm
         if reach_tol is not None:
-            off = off * sway_scale(pos, off, reach, reach_tol)[:, None]
+            off = off * sway_scale(pos, off, reach, reach_tol - FP_MARGIN)[:, None]
         pos = pos + off
     fp = 0.0
     if reach_tol is not None:                                                  # safety net; fp: how far it moved (m)
