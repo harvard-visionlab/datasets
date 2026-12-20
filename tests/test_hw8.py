@@ -64,3 +64,14 @@ def test_novel_route_spreads_over_rooms():
     assert len(goals) >= 5 and goals.max() < len(pts)
     first = [int(rooms[np.argmin(np.hypot(*(reach - pts[k]).T))]) for k in goals[:4]]
     assert len(set(first) | {0}) == 3
+
+
+def test_clean_library_drops_windows_with_yaw_snaps():
+    """A 1-frame head yaw jump above people's well-defined range invalidates every replay window that holds it."""
+    L = _lib(np.random.default_rng(0)); L["ref"] = np.zeros_like(L["ref"]); L["off"] = np.zeros_like(L["off"])
+    L["valid"] = np.ones(len(L["spd"]), bool); L["off"][3000:] = 100.0          # +100 deg in one frame at 3000
+    C = hw8.clean_library(L)
+    w = hw8.SEG + hw8.FADE
+    assert not C["valid"][3000 - w + 1:3001].any()
+    assert C["valid"][:3000 - w + 1].all() and C["valid"][3001:].all()
+    assert hw8.clean_library(L) is C and L["valid"].all()                    # cached; the source library is unchanged

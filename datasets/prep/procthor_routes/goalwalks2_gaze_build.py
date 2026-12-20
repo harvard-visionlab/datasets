@@ -29,7 +29,7 @@ goalwalks variant: the goalwalks camera has no separate head, so head_headings =
 goalwalks-jit7 / goalwalks-coord7 variants (procthor-goalwalks-gaze-jit7 / -coord7): the goalwalks variant under policy
 jit_a7 (head-locked out-and-back jumps, ~7 deg) / coord_a7 (coordinated eye-head-body gaze, ~7 deg target-to-target).
 goalwalks-hw8v2nl / goalwalks-hw8v2nl-head variants (procthor-goalwalks-gaze-hw8v2nl / procthor-goalwalks-gaze-hw8v2nl-head):
-the procthor-goalwalks-objects walk keys (same clip_ids, order, folders, splits) under policy hw8v2nL (gaze.py render
+the procthor-goalwalks-objects walk keys (same clip_ids, order, folders, splits) under policy hw8v2nLc (gaze.py render
 --head-frames: hw8 novelty-biased route from the plan's start, re-timed body path + Nymeria head from hw8.motion, eye under
 the hw8 eye policy). ONE render pass stores both camera views per walk; the eye store's video / headings / pitches are the
 eye camera, the head store's are the head camera; every other field (positions, head_*, body_headings, eye_in_head,
@@ -83,12 +83,12 @@ VARIANTS = {   # dataset, base dataset, base store name, frames per second of si
                              source="procthor_routes.gaze render (coord_a7) on procthor-goalwalks plans", policy="coord_a7"),
     "goalwalks-hw8v2nl": dict(dataset="procthor-goalwalks-gaze-hw8v2nl", base="procthor-goalwalks-objects",
                              base_store=lambda f: gw_store("objects", f), hz=1000.0 / (0.115 / 1.3 * 1000), same=(),
-                             source="procthor_routes.gaze render --head-frames (hw8v2nL) on procthor-goalwalks plans; eye camera",
-                             policy="hw8v2nL", hw8=True, camera="eye", yaw_lim=46.5),
+                             source="procthor_routes.gaze render --head-frames (hw8v2nLc) on procthor-goalwalks plans; eye camera",
+                             policy="hw8v2nLc", hw8=True, camera="eye", yaw_lim=46.5),
     "goalwalks-hw8v2nl-head": dict(dataset="procthor-goalwalks-gaze-hw8v2nl-head", base="procthor-goalwalks-objects",
                                   base_store=lambda f: gw_store("objects", f), hz=1000.0 / (0.115 / 1.3 * 1000), same=(),
-                                  source="procthor_routes.gaze render --head-frames (hw8v2nL) on procthor-goalwalks plans; head camera",
-                                  policy="hw8v2nL", hw8=True, camera="head", pair="goalwalks-hw8v2nl", yaw_lim=46.5),
+                                  source="procthor_routes.gaze render --head-frames (hw8v2nLc) on procthor-goalwalks plans; head camera",
+                                  policy="hw8v2nLc", hw8=True, camera="head", pair="goalwalks-hw8v2nl", yaw_lim=46.5),
 }
 VARIANT = "goalwalks2"; V = VARIANTS[VARIANT]; DATASET = V["dataset"]; CAPTURE_HZ = V["hz"]
 
@@ -166,6 +166,10 @@ def _scan(args) -> dict:
                amp_deg_median=float(np.median(amp)) if len(amp) else 0.0, share_limit_forced=float(np.mean(causes[1:] == "limit")) if len(amp) else 0.0,
                eye_in_head_max_abs_yaw_deg=float(np.abs(eih[:, 0]).max()), eye_in_head_pitch_min_deg=float(eih[:, 1].min()),
                eye_in_head_pitch_max_deg=float(eih[:, 1].max()), frames_over_limit=over, mean_brightness=float(x.mean()))
+    if V.get("hw8"):                                                      # head yaw step vs people's (hw8.YAW_STEP_MAX)
+        from .hw8 import YAW_STEP_MAX
+        hs = np.abs(wrap(np.diff(d("head_headings")))) * 180.0 / math.pi
+        row.update(head_yaw_step_max_deg=float(hs.max()), head_frames_over_people=int((hs > YAW_STEP_MAX).sum()))
     if V.get("extra"):
         row.update({f"seg_{c}_mean": float(m) for c, m in zip(SEG_CLASSES, f["seg_share"].astype(np.float64).mean(0))})
     fx = pd.DataFrame(dict(clip_id=clip_id, fixation_idx=np.arange(len(z["fix_t"]), dtype=np.int16), frame=z["fix_t"].astype(np.int16),
@@ -217,6 +221,8 @@ def cmd_index(a) -> int:
           "egomotion_head_4dof": head, "egomotion_body": body, "counts": df["folder"].value_counts().to_dict(),
           "frames_over_limit": int(df["frames_over_limit"].sum()),
           "eye_in_head_max_abs_yaw_deg": float(df["eye_in_head_max_abs_yaw_deg"].max()),
+          **({"head_yaw_step_max_deg": float(df["head_yaw_step_max_deg"].max()),
+              "head_frames_over_people": int(df["head_frames_over_people"].sum())} if V.get("hw8") else {}),
           "gaze": {k: float(df[k].median()) for k in ("fix_ms_mean", "amp_deg_median", "share_limit_forced", "fixations")}}
     (a.work / "stats_train.json").write_text(json.dumps(st, indent=1))
     print(json.dumps(st, indent=1), flush=True)

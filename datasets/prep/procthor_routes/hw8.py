@@ -119,6 +119,25 @@ def load_library(path):
     z = np.load(path); return {k: z[k] for k in z.files}
 
 
+# people's head yaw speed where yaw is well defined (Nymeria library, both frames |head pitch| < 40 deg, 2.47 M frame pairs):
+# p99.99 of |yaw step| = 45.3 deg/frame (p99.999 52.6, max 60.8). Looking steeply down (|pitch| >= 60) the head's yaw is
+# ill-defined and the tracks hold 1-frame yaw jumps to 179 deg (> 60 deg/frame 0.29 % of those frames vs 0.0001 %); replay
+# copies the per-frame yaw step, so such windows gave hw8v2nL non-human head snaps (0.03 % of frames, 9 % of walks).
+YAW_STEP_MAX = 45.3
+
+
+def clean_library(lib, yaw_max=YAW_STEP_MAX):
+    """The library with every replay window (start .. start + SEG + FADE) that holds a head yaw step > yaw_max deg/frame
+    marked invalid (George 2026-12-20: fix the head snaps before release). Cached on the library dict."""
+    key = ("_clean", yaw_max)
+    if key not in lib:
+        hw = lib["ref"].astype(float) + lib["off"].astype(float); st = lib["stretch"]
+        bad = np.r_[False, (st[1:] == st[:-1]) & (np.abs(wrap(np.diff(hw))) > yaw_max)]
+        cs = np.r_[0, np.cumsum(bad)]; i = np.arange(len(hw)); e = np.minimum(i + SEG + FADE, len(hw))
+        lib[key] = dict(lib, valid=lib["valid"] & ((cs[e] - cs[i]) == 0))
+    return lib[key]
+
+
 # ---------------------------------------------------------------- route geometry -------------------------------------
 class Route:
     """The plan path as a function of arc length s (m). smooth: Gaussian sigma (m) along the arc, so grid-path corners

@@ -393,6 +393,10 @@ POLICIES["hw8v2n"] = dict(POLICIES["hw8v2m"], shift_dps=225.0)
 # gaze and |gaze pitch| < 40 deg (steeper gaze makes yaw ill-defined: the raw tail to 180 deg is that artefact; the 3-D
 # gaze-head angle p99.9 is 50 deg) = 46.5 deg. Beyond it the eye is carried with the head; shift_dps cap unchanged.
 POLICIES["hw8v2nL"] = dict(POLICIES["hw8v2n"], eih_lim=46.5)
+# v2nLc (George 2026-12-20): v2nL's head had non-human 1-frame yaw snaps (45-118 deg, 0.03 % of frames, 9 % of walks),
+# copied from Nymeria frames where yaw is ill-defined (steep head pitch). Replay windows holding a yaw step above people's
+# well-defined range (hw8.YAW_STEP_MAX) are never chosen. Same routes and rng streams (rng_name hw8r).
+POLICIES["hw8v2nLc"] = dict(POLICIES["hw8v2nL"], lib_yaw_max=45.3)
 # round 3 (George 2026-12-15): novel=True: the route is hw8.novel_route (novelty-biased goals on the plan's reachable grid,
 # from the plan's start point) instead of the goalwalks route; walking speed x hw8.SPEED (1.5)
 SEG_CLASSES = ("floor", "wall", "door", "furniture", "other")
@@ -1441,6 +1445,8 @@ def hw8_poses(house, plan_pos, plan_gf, split, hi, seed, pname, L, N=None, plan_
         plan_pos, plan_gf = hw8.novel_route(reach, rooms_of(reach, house), plan_pos[0], walk_rng(split, hi, seed, rn + ":route"),
                                             **P.get("route_kw", {}))
     objs = np.array([[o["position"]["x"], o["position"]["z"], o["position"]["y"]] for o in house.get("objects", [])], float).reshape(-1, 3)
+    if P.get("lib_yaw_max"):                                                   # drop windows with non-human yaw steps
+        L = hw8.clean_library(L, P["lib_yaw_max"])
     m = hw8.motion(P["hw8"], plan_pos, plan_gf, N, L, walk_rng(split, hi, seed, rn + ":motion"),
                    rooms_of(plan_pos, house), objs, rooms_of(objs[:, :2], house) if len(objs) else None,
                    head_wn=P.get("head_wn"), part_wn=P.get("part_wn"), sm=P.get("sm"), **P.get("motion_kw", {}))
