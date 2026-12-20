@@ -407,13 +407,19 @@ POLICIES["hw8v2nLc"] = dict(POLICIES["hw8v2nL"], lib_yaw_max=45.3, transit_cont=
 # and the 0.6 m pass radius at the pick frame; during a head turn (10-45 deg/frame) they were out of range or passed by the
 # time the gaze landed, and the next frame re-picked. Shifts were also timed in world coordinates, so a shift chasing a
 # turning head was clamped at the eye limit and restarted from rest each frame.
-# pick_land: a target must be in range and not passed at the frame where the gaze lands (_land_t), not only now.
+# pick_land: a target must be in range and not passed on the first fixation frame after the gaze lands (_land_t + 1),
+# not only now (a point within one step of the 0.6 m pass radius was picked and passed the next frame, every frame).
 # transit_eih: a shift is an eye-in-head min-jerk movement (peak speed shift_dps) to where the target is when it lands,
 # the head's own movement added (the oculomotor speed limit is eye-in-head); it cannot leave the eye range mid-flight.
-# limit_land: a limit pick with the eye behind a turning head (>= onset_dps) aims where the turn ends, as at its onset.
+# limit_land: a limit pick with the eye behind a turning head (>= onset_dps); see Ld4.
 POLICIES["hw8v2nLd1"] = dict(POLICIES["hw8v2nLc"], pick_land=True)
 POLICIES["hw8v2nLd2"] = dict(POLICIES["hw8v2nLd1"], transit_eih=True)
-POLICIES["hw8v2nLd3"] = dict(POLICIES["hw8v2nLd2"], limit_land=True)
+# Ld3 (worst-house render only, code since replaced) aimed limit picks at the turn's end (_turn_goal, people's onset gain): in sustained turns (> 180 deg within
+# onset_look) the wrapped extent flipped sign and the goal fell behind the head (1-frame eye snaps of 55-127 deg).
+# limit_land now (Ld4): like a nystagmus quick phase, the eye lands ahead of the head (0.8 yaw_lim, the onset range) at
+# the frame where it lands (_lead_goal), so the head turns through the fixation. Ld2/Ld4 also hold a 1-frame
+# eye-in-head shift from where the eye stopped (the Ld2 worst-house render predates that).
+POLICIES["hw8v2nLd4"] = dict(POLICIES["hw8v2nLd2"], limit_land=True)
 # round 3 (George 2026-12-15): novel=True: the route is hw8.novel_route (novelty-biased goals on the plan's reachable grid,
 # from the plan's start point) instead of the goalwalks route; walking speed x hw8.SPEED (1.5)
 SEG_CLASSES = ("floor", "wall", "door", "furniture", "other")
@@ -1007,7 +1013,7 @@ class Gaze:
                 + math.sin(math.radians(tp)) * math.sin(math.radians(gp))))))
             if A < 0.5 or not self.ok(t, P):
                 continue
-            if pol.get("pick_land") and not self.ok(self._land_t(t, P, gy, gp), P):   # in range, not passed, where it lands
+            if pol.get("pick_land") and not self.ok(min(self._land_t(t, P, gy, gp) + 1, n - 1), P):   # fixatable after landing
                 continue
             if kind in pol.get("el_kinds", ()):                                # eye-level prior: elevation near el0 deg down
                 rel *= math.exp(-abs(tp - el0) / pol["el_tau"])
@@ -1084,6 +1090,14 @@ class Gaze:
                 c = min(t + int(math.ceil(1.875 * abs(wrap_deg(g - y)) / vf)), n - 1)
             goal = hy[c] + float(np.clip(wrap_deg(hy[t] + dH - hy[c]), -lim, lim))
         return goal
+
+    def _lead_goal(self, t, y, sd):
+        """limit_land: a quick phase during a turn in direction sd lands ahead of the head (0.8 yaw_lim, the onset range)
+        at the frame where it lands."""
+        pol = self.pol; hy, n = self.hyaw, len(self.hyaw); lim = 0.8 * pol["yaw_lim"]
+        vf = pol["shift_dps"] * self.dt / 1000.0; A = abs(sd * lim - wrap_deg(y - hy[t]))   # eye-in-head amplitude
+        c = min(t + max(1, int(math.ceil(1.875 * A / vf))) - 1, n - 1)        # landing frame (transit_eih timing)
+        return hy[c] + sd * lim
 
     def direction_ehb(self, t, frame):
         pol = self.pol; cam = self.cam(t); dt_s = self.dt / 1000.0
@@ -1175,7 +1189,7 @@ class Gaze:
             if cause == "limit" and pol.get("limit_land"):                     # out of range while the head turns: shift
                 hv = wrap_deg(self.hyaw[t] - self.hyaw[t - 1]) / dt_s           # towards where the turn ends, like an onset
                 if abs(hv) >= pol["onset_dps"] and wrap_deg(y - self.hyaw[t]) * hv < 0:   # (eye left behind the head)
-                    goal = self._turn_goal(t, y, int(np.sign(hv)))
+                    goal = self._lead_goal(t, y, int(np.sign(hv)))
             oid, P, _, kind, A = self._ehb_pick(t, frame, y, p, goal=goal, step=step)
         if pol.get("onset"):
             self.onset_pending = False
@@ -1203,8 +1217,9 @@ class Gaze:
             if d > 1:
                 self.transit = dict(eih=True, e0y=e0y, e0p=e0p, ely=ely, elp=elp, k=1, d=d); f = min_jerk(1.0 / d)
                 y, p = self.hyaw[t] + e0y + f * (ely - e0y), self.hpitch[t] + e0p + f * (elp - e0p)
-            else:
-                y, p = self.hyaw[t] + ely, self.hpitch[t] + elp
+            else:                                                              # one frame: hold from where the eye is (it
+                ly_, lp_ = y, p; y, p = self.hyaw[t] + ely, self.hpitch[t] + elp     # may stop short at the range)
+                self.anchor = (y, p, ly_, lp_, self.hyaw[t])
         elif vf > 0 and (Am > vf or (sm and Am > sm)):                         # large shift: spread over frames (peak gaze speed)
             d = max(int(math.ceil(Am / vf)), int(math.ceil(Am / sm)) if sm else 1)
             while Am * max(min_jerk((i + 1) / d) - min_jerk(i / d) for i in range(d)) > vf:

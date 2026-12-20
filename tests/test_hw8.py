@@ -127,3 +127,42 @@ def test_v2nlc_eye_not_pinned_across_seam():
         s, l = hw8.runs(np.abs(eih) >= 46.4)
         assert (l.max() if len(l) else 0) <= 8, (seed, l.max())
         assert np.abs(eih).max() <= 46.5 + 1e-6
+
+
+def test_v2nld_eih_shift_lands_on_target():
+    """transit_eih (v2nLd2/4): a multi-frame shift is planned in the head; where it lands the gaze is on its target (unless
+    the target is beyond the eye range there), the eye never leaves its range mid-flight, and per-frame eye-in-head steps
+    stay within one peak-speed step."""
+    from datasets.prep.procthor_routes import gaze
+    w = lambda x: (x + 180.0) % 360.0 - 180.0
+    for pol in ("hw8v2nLd2", "hw8v2nLd4"):
+        vf = gaze.POLICIES[pol]["shift_dps"] * gaze.DT_MS / 1000.0
+        for seed in (5, 7):
+            a = _seam_walk(pol, seed); eih = a["eye_in_head_deg"][:, 0]
+            assert np.abs(eih).max() <= 46.5 + 1e-6
+            sac = a["saccade"].astype(bool); fi = a["fix_idx"]
+            ends = np.where(sac[:-1] & ~sac[1:])[0]                      # last shift frame before a fixation frame
+            on = 0
+            for t in ends:
+                P = a["targets"][fi[t]]; cam = np.r_[a["pos_u"][t, 0], 1.5, a["pos_u"][t, 1]]
+                ty = np.degrees(np.arctan2(P[0] - cam[0], P[2] - cam[2]))
+                if abs(w(ty - a["head_yaw_deg"][t])) < 46.0:
+                    on += abs(w(a["yaw_deg"][t] - ty)) < 0.5
+                    assert abs(w(a["yaw_deg"][t] - ty)) < 0.5, (pol, seed, t)
+            assert on > 3
+            mid = sac[1:] & sac[:-1] & (fi[1:] == fi[:-1])                 # frames inside one shift
+            assert (np.abs(np.diff(eih))[mid] <= vf + 1e-6).all()
+
+
+
+def test_lead_goal_ahead_of_head_in_sustained_turn():
+    """limit_land (v2nLd4): in a 300 deg head turn at 20 deg/frame the quick-phase goal is ahead of the head where it lands."""
+    from datasets.prep.procthor_routes import gaze
+    w = lambda x: (x + 180.0) % 360.0 - 180.0
+    hy = w(np.r_[np.zeros(10), np.arange(1, 16) * 20.0, np.full(35, 300.0)])
+    g = gaze.Gaze.__new__(gaze.Gaze); g.pol = gaze.POLICIES["hw8v2nLd4"]; g.hyaw = hy; g.dt = gaze.DT_MS
+    lim = 0.8 * g.pol["yaw_lim"]; vf = g.pol["shift_dps"] * gaze.DT_MS / 1000.0
+    for t in (10, 12, 14, 18):
+        goal = g._lead_goal(t, hy[t] - 40.0, 1)                               # eye 40 deg behind the head
+        c = t + int(np.ceil(1.875 * (40.0 + lim) / vf)) - 1                   # where it lands (eye-in-head timing)
+        assert abs(w(goal - hy[c]) - lim) < 1e-6 and w(hy[c] - hy[t]) * w(goal - hy[t]) >= 0, (t, goal)
