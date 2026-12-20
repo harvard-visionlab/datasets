@@ -51,3 +51,11 @@ def test_pose_checks():
     assert "pos_step" in v and "reach_dist" in v
     m3 = dict(m, head_pitch_deg=m["head_pitch_deg"].copy()); m3["head_pitch_deg"][100] = 60.0
     assert "head_pitch_step" in G.pose_checks(m3, POL)["violations"]
+
+
+def test_shift_step_gate_v2nld():
+    """transit_eih policies: an eye-in-head step above one peak-speed step inside a shift is caught (exact invariant)."""
+    P = gaze.POLICIES["hw8v2nLd"]; vf = P["shift_dps"] * gaze.DT_MS / 1000.0
+    z = _fix0(_walk()); assert "shift_step_excess" not in G.render_checks(z, P)["violations"]
+    z["yaw_deg"][101] = z["yaw_deg"][100] + (z["head_yaw_deg"][101] - z["head_yaw_deg"][100]) + vf + 3.0   # frames 100-102: one shift
+    assert "shift_step_excess" in G.render_checks(z, P)["violations"].split(",")

@@ -106,6 +106,9 @@ def render_checks(z, pol, rgb=None, view="eye") -> dict:
     for k in ("eye_depth_min", "head_depth_min"):
         if k in z:
             out[k] = float(np.min(z[k]))
+    if pol.get("transit_eih"):                                                 # exact: eye-in-head step within one shift <= vf
+        mid = sac[1:] & sac[:-1] & (fi[1:] == fi[:-1]); st = np.hypot(wrap(np.diff(eih)), np.diff(eihp))
+        out["shift_step_excess"] = float(max(0.0, (st[mid] - vf).max())) if mid.any() else 0.0
     if rgb is not None:
         f = np.asarray(rgb); same = (f[1:] == f[:-1]).reshape(len(f) - 1, -1).all(1)
         cy, cp = (ey, ep) if view == "eye" else (hy, hp)
@@ -122,6 +125,8 @@ def render_checks(z, pol, rgb=None, view="eye") -> dict:
     for k in ("dup_frames", "flat_frames"):
         if k in out:
             lims[k] = (out[k], 0)
+    if "shift_step_excess" in out:
+        lims["shift_step_excess"] = (out["shift_step_excess"], 0.01)
     out["violations"] = ",".join(_viol(out, lims))
     return out
 

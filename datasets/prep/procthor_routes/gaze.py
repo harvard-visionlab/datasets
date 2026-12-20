@@ -1206,8 +1206,8 @@ class Gaze:
         sm = pol.get("shift_mean")                                              # duration law: frames = ceil(A / mean deg per frame)
         if vf > 0 and pol.get("transit_eih"):                                  # the eye's shift, in the head, to where P is
             e0y, e0p = wrap_deg(y0 - self.hyaw[t]), p0 - self.hpitch[t]; n = len(self.pos); d = 1; lim = pol["eih_lim"]
-            for _ in range(4):                                                 # landing frame <-> duration (converges fast)
-                tl = min(t + d - 1, n - 1); ly_, lp_ = look_at(self.cam(tl), P)
+            while True:                                                        # landing frame <-> duration: d only grows and
+                tl = min(t + d - 1, n - 1); ly_, lp_ = look_at(self.cam(tl), P)   # the clipped amplitude is bounded, so it ends
                 ely = float(np.clip(wrap_deg(ly_ - self.hyaw[tl]), -lim, lim)); elp = float(np.clip(lp_ - self.hpitch[tl], *PITCH_LIM))
                 Ae = math.hypot(ely - e0y, elp - e0p); d_ = max(1, int(math.ceil(Ae / vf)))
                 while Ae * max(min_jerk((i + 1) / d_) - min_jerk(i / d_) for i in range(d_)) > vf:
