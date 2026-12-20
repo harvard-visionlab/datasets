@@ -75,13 +75,17 @@ def pose_checks(m, pol, reach=None) -> dict:
                still_run_s=longest(step < 1e-4) * DT)
     if reach is not None:
         R = np.asarray(reach, float)[:, :2]                                    # nearest node per frame (numpy; no scipy needed)
-        out["reach_dist"] = float(max(np.sqrt(((R[None] - c[:, None]) ** 2).sum(-1)).min(1).max() for c in np.array_split(pos, max(1, len(pos) // 200))))
+        dist = lambda P: float(max(np.sqrt(((R[None] - c[:, None]) ** 2).sum(-1)).min(1).max() for c in np.array_split(P, max(1, len(P) // 200))))
+        out["reach_dist"] = dist(pos); out["reach_dist_mid"] = dist(0.5 * (pos[1:] + pos[:-1]))   # midpoints: no hop over a gap
+    out["pos_d2"] = float(np.hypot(*np.diff(pos, 2, axis=0).T).max()) if len(pos) > 2 else 0.0      # reported: kinks / jumps (m)
+    if "fp_moved" in m:
+        out["fp_moved"] = float(m["fp_moved"])                                 # reported: hw8.motion's last footprint() (m)
     lims = dict(nonfinite=(out["nonfinite"], 0), head_yaw_step=(out["head_yaw_step"], PEOPLE["head_yaw_step"]),
                 head_pitch_step=(out["head_pitch_step"], PEOPLE["head_pitch_step"]),
                 pos_step=(out["pos_step"], (PEOPLE["speed"] + sway_rate(pol)) * DT),
                 travel_step_moving=(out["travel_step_moving"], PEOPLE["travel_step_moving"]))
     if reach is not None:
-        lims["reach_dist"] = (out["reach_dist"], REACH_TOL)
+        lims["reach_dist"] = (out["reach_dist"], REACH_TOL); lims["reach_dist_mid"] = (out["reach_dist_mid"], REACH_TOL)
     out["violations"] = ",".join(_viol(out, lims))
     out["still_run_over_pause_cap"] = int(out["still_run_s"] > 5.0)            # reported (route may end early), not a gate
     return out

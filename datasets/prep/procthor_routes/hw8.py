@@ -163,13 +163,18 @@ class Route:
     def __init__(self, pos, smooth=0.3, step=0.05):
         P = np.asarray(pos, float); s = np.r_[0.0, np.cumsum(np.hypot(*np.diff(P, axis=0).T))]; self.s_plan = s
         if smooth and s[-1] > 0:
-            u = np.arange(0.0, s[-1] + 1e-9, step); Q = np.stack([np.interp(u, s, P[:, 0]), np.interp(u, s, P[:, 1])], -1)
+            u = np.arange(0.0, s[-1] + 1e-9, step); Q = np.stack([np.interp(u, s, P[:, 0]), np.interp(u, s, P[:, 1])], -1); self.pos0 = Q
             k = int(3 * smooth / step); g = np.exp(-0.5 * (np.arange(-k, k + 1) * step / smooth) ** 2); g /= g.sum()
             Q = np.stack([np.convolve(np.pad(Q[:, i], k, mode="edge"), g, "valid") for i in range(2)], -1)
             sq = np.r_[0.0, np.cumsum(np.hypot(*np.diff(Q, axis=0).T))]; self._map = (u, sq); P, s = Q, sq
         else:
-            self._map = (s, s)
+            self._map = (s, s); self.pos0 = P
         self.pos, self.s = P, s; self.end = float(self.s[-1])
+
+    def on_footprint(self, Q):
+        """Replace the dense points by Q (same samples) and re-measure arc length (plan arc -> arc map kept per sample)."""
+        Q = np.asarray(Q, float); sq = np.r_[0.0, np.cumsum(np.hypot(*np.diff(Q, axis=0).T))]
+        self._map = (self._map[0], sq) if len(self._map[0]) == len(Q) else (sq, sq); self.pos, self.s = Q, sq; self.end = float(sq[-1])
 
     def s_of(self, s_plan):
         """Arc length on this (smoothed) route of the plan arc length s_plan."""
@@ -466,15 +471,59 @@ def gait_sway(pos, ref, s, rng, g):
     r = np.radians(ref); return lat, np.stack([np.cos(r), -np.sin(r)], -1)    # right of yaw atan2(dx, dz): (cos, -sin)
 
 
+def _edges(reach, grid=0.25):
+    """Segments [E, 2, 2] between 4-neighbour reachable nodes (an isolated node: a zero-length segment)."""
+    R = np.asarray(reach, float)[:, :2]; o = R.min(0); key = {tuple(k): i for i, k in enumerate(np.round((R - o) / grid).astype(int))}
+    E = []; deg = np.zeros(len(R), int)
+    for (ix, iz), i in key.items():
+        for dx, dz in ((1, 0), (0, 1)):
+            j = key.get((ix + dx, iz + dz))
+            if j is not None:
+                E.append((R[i], R[j])); deg[i] += 1; deg[j] += 1
+    E += [(R[i], R[i]) for i in np.nonzero(deg == 0)[0]]
+    return np.array(E, float).reshape(-1, 2, 2)
+
+
 def footprint(pos, reach, tol):
-    """Positions moved onto the reachable footprint: the union of discs of radius tol around the grid nodes. A point
-    farther than tol from every node goes to the nearest point of that union (along the line to its nearest node: the
-    nearest disc is the nearest node's). Points inside are unchanged."""
-    pos = np.asarray(pos, float); R = np.asarray(reach, float)[:, :2]; i = np.empty(len(pos), int)   # numpy (no scipy in
-    for c in np.array_split(np.arange(len(pos)), max(1, len(pos) // 200)):                         # the gate venv)
-        i[c] = ((R[None] - pos[c, None]) ** 2).sum(-1).argmin(1)
-    q = R[i]; d = np.hypot(*(pos - q).T)
-    k = np.where(d > tol, tol / np.maximum(d, 1e-12), 1.0); return q + (pos - q) * k[:, None]
+    """Positions moved onto the reachable footprint: points within tol of a grid edge between two 4-neighbour reachable
+    nodes (tubes; with tol = half the grid step a cell with 4 reachable corners is covered and every point is within
+    half the cell diagonal, 0.177 m, of a node; flat along walls, unlike a union of node discs, whose scalloped edge a
+    step's chord leaves). A point outside goes to the nearest point of the union (the nearest tube's)."""
+    pos = np.asarray(pos, float); E = _edges(reach); A, B = E[:, 0], E[:, 1]; AB = B - A; L2 = np.maximum((AB ** 2).sum(-1), 1e-12)
+    out = pos.copy()
+    for c in np.array_split(np.arange(len(pos)), max(1, len(pos) // 100)):
+        P = pos[c, None]; u = np.clip(((P - A[None]) * AB[None]).sum(-1) / L2[None], 0, 1); Q = A[None] + u[..., None] * AB[None]
+        d2 = ((P - Q) ** 2).sum(-1); i = d2.argmin(1); q = Q[np.arange(len(c)), i]; d = np.sqrt(d2[np.arange(len(c)), i])
+        k = np.where(d > tol, tol / np.maximum(d, 1e-12), 1.0); out[c] = q + (pos[c] - q) * k[:, None]
+    return out
+
+
+def footprint_dist(pos, reach):
+    """Distance of each position to the nearest grid edge (footprint())."""
+    pos = np.asarray(pos, float); E = _edges(reach); A, B = E[:, 0], E[:, 1]; AB = B - A; L2 = np.maximum((AB ** 2).sum(-1), 1e-12); d = np.empty(len(pos))
+    for c in np.array_split(np.arange(len(pos)), max(1, len(pos) // 100)):
+        P = pos[c, None]; u = np.clip(((P - A[None]) * AB[None]).sum(-1) / L2[None], 0, 1); d[c] = np.sqrt(((P - A[None] - u[..., None] * AB[None]) ** 2).sum(-1).min(1))
+    return d
+
+
+def route_footprint(R, reach, tol, k=6):
+    """The corner-cut route kept on the footprint without jumps: each dense sample moves from the uncut plan path
+    (R.pos0, on the grid) towards its corner-cut point (R.pos) by the largest share that stays on the footprint, smoothed
+    along the route (sway_scale, +-k samples); a last footprint() catches what the plan path itself leaves. Returns the
+    dense points (same arc parameter R.s)."""
+    D = R.pos - R.pos0; return footprint(R.pos0 + D * sway_scale(R.pos0, D, reach, tol, k=k)[:, None], reach, tol)
+
+
+def sway_scale(pos, off, reach, tol, k=4, n=11):
+    """Per frame, the largest share a in [0, 1] of the sway offset off [N, 2] that keeps the segment pos -> pos + a off on
+    the footprint (pos is on it), then a running minimum over +-k frames averaged over +-k frames (never above the frame's
+    own share, and continuous): the sway shrinks smoothly near walls instead of being clipped."""
+    pos, off = np.asarray(pos, float), np.asarray(off, float); A = np.linspace(0.0, 1.0, n)
+    d = footprint_dist((pos[:, None] + A[None, :, None] * off[:, None]).reshape(-1, 2), reach)
+    ok = (d <= tol + 1e-9).reshape(len(pos), n); first_bad = np.where(ok.all(1), n, np.argmin(ok, 1)); a = A[np.maximum(first_bad - 1, 0)]
+    a = np.where(first_bad == 0, 0.0, a); N = len(a)
+    mn = np.array([a[max(0, t - k):t + k + 1].min() for t in range(N)])
+    return np.array([mn[max(0, t - k):t + k + 1].mean() for t in range(N)])
 
 
 def motion(variant, plan_pos, goal_frames, N, lib, rng, plan_rooms=None, objects=None, obj_rooms=None, speed=SPEED, head_wn=None, head_zeta=1.0, part_wn=None, sm=None, tau=0.7,
@@ -487,9 +536,13 @@ def motion(variant, plan_pos, goal_frames, N, lib, rng, plan_rooms=None, objects
     durations; rule 3), recenter (replay discrete re-centering; rule 5), gait (dict, head/camera sway; rule 1); hw8s fast
     head shifts via sm p_fast / fast_k (rule 4). w_cost: replay window-cost overrides (W_COST keys, e.g. spont: the
     penalty on spontaneous pauses; 0 lets them occur at the library rate). pause_q: replay pause-duration quantiles.
-    reach_tol (m, with reach [K, 2+]): keep the camera within reach_tol of a reachable-grid node (George 2026-12-20, depth
-    option b: the sway and corner cutting may not leave the footprint the agent can stand on; see footprint())."""
-    R = Route(plan_pos, smooth=route_smooth); gf = np.asarray(goal_frames, int); stops = R.s_of(R.s_plan[gf]); lib = scaled(lib, speed)
+    reach_tol (m, with reach [K, 2+]): keep the camera within reach_tol of a grid edge between reachable nodes (George
+    2026-12-20, depth option b: the corner cutting and sway may not leave the footprint the agent can stand on; see
+    footprint(), route_footprint(), sway_scale()); the returned fp_moved is how far the final safety footprint() moved."""
+    R = Route(plan_pos, smooth=route_smooth)
+    if reach_tol is not None:                                                  # the route on the footprint (its own arc
+        R.on_footprint(route_footprint(R, reach, reach_tol))                   # length: speeds stay the walker's)
+    gf = np.asarray(goal_frames, int); stops = R.s_of(R.s_plan[gf]); lib = scaled(lib, speed)
     if variant == "replay":
         s, off, hp, src, dh = replay(R, stops, N, lib, rng, w=dict(W_COST, **(w_cost or {})), pauses=pauses, pause_q=pause_q); pos = R.at(s); ref = travel_ref(pos)
         paused = np.r_[True, np.diff(s) < STILL * DT]
@@ -525,7 +578,11 @@ def motion(variant, plan_pos, goal_frames, N, lib, rng, plan_rooms=None, objects
         state[max(0, a - 11):a][paused[max(0, a - 11):a]] = "pre_walk"
     gfn = np.array([int(np.argmax(s >= x - 1e-6)) if (s >= x - 1e-6).any() else N for x in stops], int)
     if gait is not None:                                                       # rule 1: sway the head/camera position only
-        lat, nrm = gait_sway(pos, ref, s, rng, gait); pos = pos + lat[:, None] * nrm
-    if reach_tol is not None:
-        pos = footprint(pos, reach, reach_tol)
-    return dict(pos_u=pos, travel_deg=ref, head_yaw_deg=hy, head_pitch_deg=hp, state=state, goal_frames=gfn, s=s, src=src)
+        lat, nrm = gait_sway(pos, ref, s, rng, gait); off = lat[:, None] * nrm
+        if reach_tol is not None:
+            off = off * sway_scale(pos, off, reach, reach_tol)[:, None]
+        pos = pos + off
+    fp = 0.0
+    if reach_tol is not None:                                                  # safety net; fp: how far it moved (m)
+        p2 = footprint(pos, reach, reach_tol); fp = float(np.hypot(*(p2 - pos).T).max()); pos = p2
+    return dict(fp_moved=fp, pos_u=pos, travel_deg=ref, head_yaw_deg=hy, head_pitch_deg=hp, state=state, goal_frames=gfn, s=s, src=src)

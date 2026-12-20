@@ -169,14 +169,33 @@ def test_lead_goal_ahead_of_head_in_sustained_turn():
 
 
 def test_footprint_projection():
-    """hw8v2nLe (depth option b): positions farther than tol from every reachable node go to the nearest point of the
-    footprint (union of tol discs); positions inside are unchanged."""
-    from datasets.prep.procthor_routes import hw8
+    """hw8v2nLe (depth option b): points farther than tol from every grid edge (4-neighbour reachable nodes) go to the
+    nearest point of the tubes; points inside are unchanged; with tol 0.125 every result is within 0.177 m of a node."""
+    from datasets.prep.procthor_routes import gaze
     g = np.arange(0, 2.01, 0.25); reach = np.array([(x, z) for x in g for z in g])
     pos = np.array([[0.6, 0.6], [1.0, 1.0], [-0.5, 1.0], [2.3, 2.3], [1.13, -0.3]])
-    out = hw8.footprint(pos, reach, 0.176)
+    out = hw8.footprint(pos, reach, 0.125)
     d = np.sqrt(((out[:, None] - reach[None]) ** 2).sum(-1)).min(1)
-    assert (d <= 0.176 + 1e-9).all() and np.allclose(out[:2], pos[:2])
-    assert np.allclose(out[2], [-0.176, 1.0]) and np.allclose(out[3], [2.0 + 0.176 / np.sqrt(2)] * 2)
+    assert (d <= 0.25 * np.sqrt(2) / 2 + 1e-9).all() and np.allclose(out[:2], pos[:2])
+    assert np.allclose(out[2], [-0.125, 1.0]) and np.allclose(out[3], [2.0 + 0.125 / np.sqrt(2)] * 2) and np.allclose(out[4], [1.13, -0.125])
+    assert np.allclose(hw8.footprint_dist(out, reach)[2:], 0.125)
+    assert gaze.POLICIES["hw8v2nLe"]["motion_kw"]["reach_tol"] == 0.125 and gaze.POLICIES["hw8v2nLe"]["refix_land"]
+
+
+def test_motion_footprint_continuous():
+    """Le motion round a wall end (a hairpin past two convex obstacle corners; the 0.66 m corner cut alone leaves the
+    grid by ~0.27 m): every frame and frame midpoint within 0.177 m of a node, steps as without the footprint (+1 cm),
+    and the final safety projection moves nothing."""
     from datasets.prep.procthor_routes import gaze
-    assert gaze.POLICIES["hw8v2nLe"]["motion_kw"]["reach_tol"] == 0.176 and gaze.POLICIES["hw8v2nLe"]["refix_land"]
+    from datasets.prep.procthor_routes import hw8_gates as G
+    g = np.arange(0, 6.01, 0.25); reach = np.array([(x, z) for x in g for z in g if not (2.0 <= x <= 4.0 and 1.0 <= z <= 6.0)])
+    plan = np.array([[1.75, 5.75], [1.75, 0.75], [4.25, 0.75], [4.25, 5.75]])
+    u = np.r_[0, np.cumsum(np.hypot(*np.diff(plan, axis=0).T))]; t = np.arange(0, u[-1], 0.1)
+    plan = np.stack([np.interp(t, u, plan[:, 0]), np.interp(t, u, plan[:, 1])], -1); gf = np.array([len(plan) - 1])
+    L = _lib(np.random.default_rng(0)); P = gaze.POLICIES["hw8v2nLe"]; kw = dict(P["motion_kw"]); tol = kw.pop("reach_tol")
+    for seed in range(3):
+        a = hw8.motion("replay", plan, gf, 400, L, np.random.default_rng(seed), **kw)
+        b = hw8.motion("replay", plan, gf, 400, L, np.random.default_rng(seed), reach=reach, reach_tol=tol, **kw)
+        ca, cb = G.pose_checks(a, P, reach), G.pose_checks(b, P, reach)
+        assert ca["reach_dist"] > 0.25 and cb["reach_dist"] <= 0.177 and cb["reach_dist_mid"] <= 0.177 and b["fp_moved"] < 1e-3
+        assert cb["pos_step"] <= ca["pos_step"] + 0.01 and cb["violations"] == ""

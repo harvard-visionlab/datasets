@@ -423,11 +423,14 @@ POLICIES["hw8v2nLd4"] = dict(POLICIES["hw8v2nLd2"], limit_land=True)
 # hw8v2nLd = Ld2 (16 worst v2nLc search houses, 32 walks: saccade runs > 17 frames 17 -> 0, max 41 -> 15, no eye snaps,
 # eye pinned at the limit <= 4 frames; Ld1 2 walks + 1 snap, Ld4 6 walks).
 POLICIES["hw8v2nLd"] = dict(POLICIES["hw8v2nLd2"])
-# hw8v2nLe = Ld + (George 2026-12-20, depth option b) the camera stays on the reachable footprint: within 0.176 m
-# (half the 0.25 m grid diagonal) of a reachable node (hw8.footprint after the sway and corner cutting; Ld s300: 93 / 103
-# of 320 walks with a frame < 0.1 m from a surface) + refix_land (refixation targets checked after landing, as pick_land).
+# hw8v2nLe = Ld + (George 2026-12-20, depth option b) the camera stays on the reachable footprint: within 0.177 m
+# (half the 0.25 m grid diagonal) of a reachable node, as tubes of 0.125 m around the edges between neighbouring
+# reachable nodes (hw8.footprint: every such point is within 0.177 m of a node, and the edge is flat along walls) (Ld s300: 93 / 103 of 320 walks with a frame < 0.1 m from a surface;
+# Ld pose gate: 211 of 320 search walks > 0.18 m off the grid, max 0.35 m). The corner-cut route is moved onto the
+# footprint without jumps (hw8.route_footprint, same arc parameter: timing unchanged), the gait sway shrinks smoothly
+# near its edge (hw8.sway_scale) + refix_land (refixation targets checked after landing, as pick_land).
 POLICIES["hw8v2nLe"] = dict(POLICIES["hw8v2nLd"], refix_land=True,
-                            motion_kw=dict(POLICIES["hw8v2nLd"]["motion_kw"], reach_tol=0.176))
+                            motion_kw=dict(POLICIES["hw8v2nLd"]["motion_kw"], reach_tol=0.125))
 # round 3 (George 2026-12-15): novel=True: the route is hw8.novel_route (novelty-biased goals on the plan's reachable grid,
 # from the plan's start point) instead of the goalwalks route; walking speed x hw8.SPEED (1.5)
 SEG_CLASSES = ("floor", "wall", "door", "furniture", "other")
@@ -1567,6 +1570,8 @@ def hw8_poses(house, plan_pos, plan_gf, split, hi, seed, pname, L, N=None, plan_
         L = hw8.clean_library(L, P["lib_yaw_max"])
     mk = dict(P.get("motion_kw", {}))
     if mk.get("reach_tol") is not None:                                        # footprint: the plan's reachable grid
+        if plan_dir is None:
+            raise ValueError("reach_tol needs plan_dir (reach.npy)")
         mk["reach"] = np.load(Path(plan_dir) / "reach.npy")
     m = hw8.motion(P["hw8"], plan_pos, plan_gf, N, L, walk_rng(split, hi, seed, rn + ":motion"),
                    rooms_of(plan_pos, house), objs, rooms_of(objs[:, :2], house) if len(objs) else None,
