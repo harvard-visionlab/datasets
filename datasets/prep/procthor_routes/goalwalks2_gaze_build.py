@@ -166,10 +166,10 @@ def _scan(args) -> dict:
                amp_deg_median=float(np.median(amp)) if len(amp) else 0.0, share_limit_forced=float(np.mean(causes[1:] == "limit")) if len(amp) else 0.0,
                eye_in_head_max_abs_yaw_deg=float(np.abs(eih[:, 0]).max()), eye_in_head_pitch_min_deg=float(eih[:, 1].min()),
                eye_in_head_pitch_max_deg=float(eih[:, 1].max()), frames_over_limit=over, mean_brightness=float(x.mean()))
-    if V.get("hw8"):                                                      # head yaw step vs people's (hw8.YAW_STEP_MAX)
-        from .hw8 import YAW_STEP_MAX
+    if V.get("hw8"):                                                      # head yaw step vs people's max (hw8.YAW_STEP_PEOPLE_MAX)
+        from .hw8 import YAW_STEP_PEOPLE_MAX
         hs = np.abs(wrap(np.diff(d("head_headings")))) * 180.0 / math.pi
-        row.update(head_yaw_step_max_deg=float(hs.max()), head_frames_over_people=int((hs > YAW_STEP_MAX).sum()))
+        row.update(head_yaw_step_max_deg=float(hs.max()), head_frames_over_people=int((hs > YAW_STEP_PEOPLE_MAX).sum()))
     if V.get("extra"):
         row.update({f"seg_{c}_mean": float(m) for c, m in zip(SEG_CLASSES, f["seg_share"].astype(np.float64).mean(0))})
     fx = pd.DataFrame(dict(clip_id=clip_id, fixation_idx=np.arange(len(z["fix_t"]), dtype=np.int16), frame=z["fix_t"].astype(np.int16),
@@ -226,7 +226,11 @@ def cmd_index(a) -> int:
           "gaze": {k: float(df[k].median()) for k in ("fix_ms_mean", "amp_deg_median", "share_limit_forced", "fixations")}}
     (a.work / "stats_train.json").write_text(json.dumps(st, indent=1))
     print(json.dumps(st, indent=1), flush=True)
-    return 0 if st["frames_over_limit"] == 0 else 1
+    bad = st["frames_over_limit"] + st.get("head_frames_over_people", 0)     # hw8: no head turns faster than people's
+    if bad:
+        print(f"INDEX FAILED: {st['frames_over_limit']} frames over the eye limits, "
+              f"{st.get('head_frames_over_people', 0)} head yaw steps over people's maximum", flush=True)
+    return 0 if bad == 0 else 1
 
 
 BASE_FIELD_TYPES = {"video": "bytes", "positions": f"float32[{N_STEPS},2]", "headings": f"float32[{N_STEPS}]",

@@ -75,3 +75,11 @@ def test_clean_library_drops_windows_with_yaw_snaps():
     assert not C["valid"][3000 - w + 1:3001].any()
     assert C["valid"][:3000 - w + 1].all() and C["valid"][3001:].all()
     assert hw8.clean_library(L) is C and L["valid"].all()                    # cached; the source library is unchanged
+
+
+def test_snap_gates():
+    """Gate (a): a cleaned library has no selectable window over the limit; the step counter flags non-human head turns."""
+    L = _lib(np.random.default_rng(1)); L["ref"] = np.zeros_like(L["ref"]); L["off"] = np.zeros_like(L["off"])
+    L["valid"] = np.ones(len(L["spd"]), bool); L["off"][2000:] = 100.0
+    assert hw8.library_snaps(L) > 0 and hw8.library_snaps(hw8.clean_library(L)) == 0
+    assert hw8.yaw_steps_over([0, 10, 80, 85]) == 1 and hw8.yaw_steps_over([170, -170, 179]) == 0   # wraps at +-180

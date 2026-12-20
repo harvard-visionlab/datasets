@@ -124,6 +124,21 @@ def load_library(path):
 # ill-defined and the tracks hold 1-frame yaw jumps to 179 deg (> 60 deg/frame 0.29 % of those frames vs 0.0001 %); replay
 # copies the per-frame yaw step, so such windows gave hw8v2nL non-human head snaps (0.03 % of frames, 9 % of walks).
 YAW_STEP_MAX = 45.3
+YAW_STEP_PEOPLE_MAX = 60.8          # the largest of those steps: no walker head may turn faster (index / 300-walk gate)
+
+
+def yaw_steps_over(yaw_deg, lim=YAW_STEP_PEOPLE_MAX):
+    """Frames whose yaw step (deg/frame) exceeds people's well-defined maximum."""
+    return int((np.abs(wrap(np.diff(np.asarray(yaw_deg, float)))) > lim).sum())
+
+
+def library_snaps(lib, yaw_max=YAW_STEP_MAX):
+    """Selectable replay windows (valid starts) holding a yaw step > yaw_max; 0 for a library passed through
+    clean_library (gate (a): checked before every hw8 render that uses lib_yaw_max)."""
+    hw = lib["ref"].astype(float) + lib["off"].astype(float); st = lib["stretch"]
+    bad = np.r_[False, (st[1:] == st[:-1]) & (np.abs(wrap(np.diff(hw))) > yaw_max)]
+    cs = np.r_[0, np.cumsum(bad)]; i = np.arange(len(hw)); e = np.minimum(i + SEG + FADE, len(hw))
+    return int((lib["valid"] & ((cs[e] - cs[i]) > 0)).sum())
 
 
 def clean_library(lib, yaw_max=YAW_STEP_MAX):
@@ -135,6 +150,8 @@ def clean_library(lib, yaw_max=YAW_STEP_MAX):
         bad = np.r_[False, (st[1:] == st[:-1]) & (np.abs(wrap(np.diff(hw))) > yaw_max)]
         cs = np.r_[0, np.cumsum(bad)]; i = np.arange(len(hw)); e = np.minimum(i + SEG + FADE, len(hw))
         lib[key] = dict(lib, valid=lib["valid"] & ((cs[e] - cs[i]) == 0))
+        if library_snaps(lib[key], yaw_max):
+            raise RuntimeError("clean_library: selectable windows still hold yaw steps above the limit")
     return lib[key]
 
 
