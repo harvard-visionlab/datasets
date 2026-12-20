@@ -402,6 +402,18 @@ POLICIES["hw8v2nL"] = dict(POLICIES["hw8v2n"], eih_lim=46.5)
 # transit_abort (Fable review 2026-12-20): a shift ends when its target is passed, or when the eye is pinned at the limit
 # and the target is out of reach (ok() fails), instead of re-timing forever; the next frame re-picks (cause limit / passed).
 POLICIES["hw8v2nLc"] = dict(POLICIES["hw8v2nL"], lib_yaw_max=45.3, transit_cont=True, transit_abort=True)
+# v2nLd candidates (render gate on v2nLc s300, 2026-12-20: 76 of 320 walks held chains of 8-17 targets in 20-41 frames
+# with no fixation frame, 95 % while walking, 70 % of the picks cause "limit"). Targets were checked against the eye range
+# and the 0.6 m pass radius at the pick frame; during a head turn (10-45 deg/frame) they were out of range or passed by the
+# time the gaze landed, and the next frame re-picked. Shifts were also timed in world coordinates, so a shift chasing a
+# turning head was clamped at the eye limit and restarted from rest each frame.
+# pick_land: a target must be in range and not passed at the frame where the gaze lands (_land_t), not only now.
+# transit_eih: a shift is an eye-in-head min-jerk movement (peak speed shift_dps) to where the target is when it lands,
+# the head's own movement added (the oculomotor speed limit is eye-in-head); it cannot leave the eye range mid-flight.
+# limit_land: a limit pick with the eye behind a turning head (>= onset_dps) aims where the turn ends, as at its onset.
+POLICIES["hw8v2nLd1"] = dict(POLICIES["hw8v2nLc"], pick_land=True)
+POLICIES["hw8v2nLd2"] = dict(POLICIES["hw8v2nLd1"], transit_eih=True)
+POLICIES["hw8v2nLd3"] = dict(POLICIES["hw8v2nLd2"], limit_land=True)
 # round 3 (George 2026-12-15): novel=True: the route is hw8.novel_route (novelty-biased goals on the plan's reachable grid,
 # from the plan's start point) instead of the goalwalks route; walking speed x hw8.SPEED (1.5)
 SEG_CLASSES = ("floor", "wall", "door", "furniture", "other")
@@ -995,6 +1007,8 @@ class Gaze:
                 + math.sin(math.radians(tp)) * math.sin(math.radians(gp))))))
             if A < 0.5 or not self.ok(t, P):
                 continue
+            if pol.get("pick_land") and not self.ok(self._land_t(t, P, gy, gp), P):   # in range, not passed, where it lands
+                continue
             if kind in pol.get("el_kinds", ()):                                # eye-level prior: elevation near el0 deg down
                 rel *= math.exp(-abs(tp - el0) / pol["el_tau"])
             d = abs(wrap_deg(ty - aim)) / pol["aim_tau"] if hg else abs(wrap_deg(ty - up)) / pol["kappa"]
@@ -1038,6 +1052,39 @@ class Gaze:
         c = self.rng.choice(len(w), p=w / w.sum()); ty, tp = look_at(cam, Ps[c])
         return self.tid, Ps[c], self.kind, math.hypot(wrap_deg(ty - gy), tp - gp)
 
+    def _land_t(self, t, P, gy, gp):
+        """Frame where a shift from gaze (gy, gp) at t to P lands: its eye-in-head amplitude at the peak-speed limit
+        (min-jerk peak 1.875 x mean speed), the head moving meanwhile."""
+        vf = self.pol.get("shift_dps", 0.0) * self.dt / 1000.0; n = len(self.pos)
+        if vf <= 0:
+            return t
+        e0y, e0p = wrap_deg(gy - self.hyaw[t]), gp - self.hpitch[t]; d = 1; tl = t
+        for _ in range(4):
+            tl = min(t + d - 1, n - 1); ly, lp = look_at(self.cam(tl), P)
+            d_ = max(1, int(math.ceil(1.875 * math.hypot(wrap_deg(ly - self.hyaw[tl]) - e0y, lp - self.hpitch[tl] - e0p) / vf)))
+            if d_ <= d:
+                break
+            d = d_
+        return min(t + d - 1, n - 1)
+
+    def _turn_goal(self, t, y, sd):
+        """Gaze goal for a head movement in direction sd under way at t: its end point (people's onset gain), within the
+        eye range around the head where the gaze lands (land_range)."""
+        pol = self.pol; hy, n = self.hyaw, len(self.hyaw); dt_s = self.dt / 1000.0; k = t
+        while k + 1 < n and k - t < pol["onset_look"] and wrap_deg(hy[k + 1] - hy[k]) * sd / dt_s >= 0.5 * pol["onset_dps"]:
+            k += 1
+        lim = 0.8 * pol["yaw_lim"]; dH = wrap_deg(hy[k] - hy[t])
+        og = next((g for lo, hi, g in pol["onset_gain"] if lo <= abs(dH) < hi), 1.0) if pol.get("onset_gain") else None
+        dH = dH * (og if og is not None else 1.0 + pol.get("onset_over", 0.0))
+        goal = hy[t] + float(np.clip(dH, -lim, lim))
+        if pol.get("land_range") and pol.get("shift_dps"):                     # eye range where the gaze lands, not now
+            vf = pol["shift_dps"] * dt_s; c = t
+            for _ in range(3):                                                 # arrival frame <-> amplitude (converges fast)
+                g = hy[c] + float(np.clip(wrap_deg(hy[t] + dH - hy[c]), -lim, lim))
+                c = min(t + int(math.ceil(1.875 * abs(wrap_deg(g - y)) / vf)), n - 1)
+            goal = hy[c] + float(np.clip(wrap_deg(hy[t] + dH - hy[c]), -lim, lim))
+        return goal
+
     def direction_ehb(self, t, frame):
         pol = self.pol; cam = self.cam(t); dt_s = self.dt / 1000.0
         # head: first-order follow of blend(path direction head_d ahead, gaze)
@@ -1072,13 +1119,17 @@ class Gaze:
             self.transit = None; self.anchor = (self.gy_hist[-1], self.gp_hist[-1], ly, lp, self.hyaw[t - 1])
         if getattr(self, "transit", None) is not None:                          # multi-frame gaze shift in progress
             tr = self.transit; tr["k"] += 1; ly, lp = look_at(cam, self.target); f = min_jerk(min(1.0, tr["k"] / tr["d"]))
-            if "dy" in tr:                                                     # transit_cont: the shift keeps its direction
-                tr["dy"] += wrap_deg(ly - tr["y0"] - tr["dy"]); y = tr["y0"] + f * tr["dy"]
+            if tr.get("eih"):                                                  # transit_eih: eye-in-head min-jerk, head added
+                y = self.hyaw[t] + tr["e0y"] + f * (tr["ely"] - tr["e0y"]); p = self.hpitch[t] + tr["e0p"] + f * (tr["elp"] - tr["e0p"])
             else:
-                y = tr["y0"] + f * wrap_deg(ly - tr["y0"])
-            p = tr["p0"] + f * (lp - tr["p0"])
+                if "dy" in tr:                                                 # transit_cont: the shift keeps its direction
+                    tr["dy"] += wrap_deg(ly - tr["y0"] - tr["dy"]); y = tr["y0"] + f * tr["dy"]
+                else:
+                    y = tr["y0"] + f * wrap_deg(ly - tr["y0"])
+                p = tr["p0"] + f * (lp - tr["p0"])
             if tr["k"] >= tr["d"]:
-                self.transit = None; self.fix_t0 = t; self.anchor = (ly, lp, ly, lp, self.hyaw[t])
+                self.transit = None; self.fix_t0 = t
+                self.anchor = (y, p, ly, lp, self.hyaw[t]) if tr.get("eih") else (ly, lp, ly, lp, self.hyaw[t])
             self.gy_prev = y; return y, float(np.clip(p, self.hpitch[t] + PITCH_LIM[0], self.hpitch[t] + PITCH_LIM[1])), True
         # gaze holds the target with stabilisation gain vor; the rest is carried by the head
         ly, lp = look_at(cam, self.target); fy, fp, fyl, fpl, fh = self.anchor; v = pol["vor"]
@@ -1097,19 +1148,7 @@ class Gaze:
             catch = (pol.get("stair") and sd and sd == self.turn_dir and not self.onset_pending
                      and wrap_deg(y - hy[t]) * sd <= pol["stair_eih"] and age >= pol.get("stair_ms", 0.0))
             if sd and (sd != self.turn_dir or catch):                          # where this head movement ends
-                k = t
-                while k + 1 < n and k - t < pol["onset_look"] and wrap_deg(hy[k + 1] - hy[k]) * sd / dt_s >= 0.5 * pol["onset_dps"]:
-                    k += 1
-                lim = 0.8 * pol["yaw_lim"]; dH = wrap_deg(hy[k] - hy[t])
-                og = next((g for lo, hi, g in pol["onset_gain"] if lo <= abs(dH) < hi), 1.0) if pol.get("onset_gain") else None
-                dH = dH * (og if og is not None else 1.0 + pol.get("onset_over", 0.0))
-                self.onset_goal = hy[t] + float(np.clip(dH, -lim, lim))
-                if pol.get("land_range") and pol.get("shift_dps"):              # eye range where the gaze lands, not now
-                    vf = pol["shift_dps"] * dt_s; c = t
-                    for _ in range(3):                                         # arrival frame <-> amplitude (converges fast)
-                        g = hy[c] + float(np.clip(wrap_deg(hy[t] + dH - hy[c]), -lim, lim))
-                        c = min(t + int(math.ceil(1.875 * abs(wrap_deg(g - y)) / vf)), n - 1)
-                    self.onset_goal = hy[c] + float(np.clip(wrap_deg(hy[t] + dH - hy[c]), -lim, lim))
+                self.onset_goal = self._turn_goal(t, y, sd)
                 self.onset_pending = True; self.onset_step = bool(catch and not pol.get("stair_full")) or bool(pol.get("onset_step"))
             self.turn_dir = sd
             if self.onset_pending and (not sd or wrap_deg(self.onset_goal - y) * sd < pol["onset_min"]):
@@ -1132,8 +1171,12 @@ class Gaze:
         if rf is not None:
             oid, P, kind, A = rf; left = max(0.0, self.fdur - age)
         else:
-            oid, P, _, kind, A = self._ehb_pick(t, frame, y, p, goal=self.onset_goal if cause == "onset" else None,
-                                                step=cause == "onset" and self.onset_step)
+            goal, step = (self.onset_goal, self.onset_step) if cause == "onset" else (None, False)
+            if cause == "limit" and pol.get("limit_land"):                     # out of range while the head turns: shift
+                hv = wrap_deg(self.hyaw[t] - self.hyaw[t - 1]) / dt_s           # towards where the turn ends, like an onset
+                if abs(hv) >= pol["onset_dps"] and wrap_deg(y - self.hyaw[t]) * hv < 0:   # (eye left behind the head)
+                    goal = self._turn_goal(t, y, int(np.sign(hv)))
+            oid, P, _, kind, A = self._ehb_pick(t, frame, y, p, goal=goal, step=step)
         if pol.get("onset"):
             self.onset_pending = False
         if kind == "heading" and cause not in ("limit", "passed", "onset"):   # nothing eligible: keep fixating
@@ -1144,7 +1187,25 @@ class Gaze:
         self.recent = (self.recent + [oid])[-3:]
         vf = pol.get("shift_dps", 0.0) * dt_s; Am = math.hypot(wrap_deg(y - y0), p - p0)
         sm = pol.get("shift_mean")                                              # duration law: frames = ceil(A / mean deg per frame)
-        if vf > 0 and (Am > vf or (sm and Am > sm)):                           # large shift: spread over frames (peak gaze speed)
+        if vf > 0 and pol.get("transit_eih"):                                  # the eye's shift, in the head, to where P is
+            e0y, e0p = wrap_deg(y0 - self.hyaw[t]), p0 - self.hpitch[t]; n = len(self.pos); d = 1; lim = pol["eih_lim"]
+            for _ in range(4):                                                 # landing frame <-> duration (converges fast)
+                tl = min(t + d - 1, n - 1); ly_, lp_ = look_at(self.cam(tl), P)
+                ely = float(np.clip(wrap_deg(ly_ - self.hyaw[tl]), -lim, lim)); elp = float(np.clip(lp_ - self.hpitch[tl], *PITCH_LIM))
+                Ae = math.hypot(ely - e0y, elp - e0p); d_ = max(1, int(math.ceil(Ae / vf)))
+                while Ae * max(min_jerk((i + 1) / d_) - min_jerk(i / d_) for i in range(d_)) > vf:
+                    d_ += 1
+                if d_ <= d:
+                    break
+                d = d_
+            tl = min(t + d - 1, n - 1); ly_, lp_ = look_at(self.cam(tl), P)
+            ely = float(np.clip(wrap_deg(ly_ - self.hyaw[tl]), -lim, lim)); elp = float(np.clip(lp_ - self.hpitch[tl], *PITCH_LIM))
+            if d > 1:
+                self.transit = dict(eih=True, e0y=e0y, e0p=e0p, ely=ely, elp=elp, k=1, d=d); f = min_jerk(1.0 / d)
+                y, p = self.hyaw[t] + e0y + f * (ely - e0y), self.hpitch[t] + e0p + f * (elp - e0p)
+            else:
+                y, p = self.hyaw[t] + ely, self.hpitch[t] + elp
+        elif vf > 0 and (Am > vf or (sm and Am > sm)):                         # large shift: spread over frames (peak gaze speed)
             d = max(int(math.ceil(Am / vf)), int(math.ceil(Am / sm)) if sm else 1)
             while Am * max(min_jerk((i + 1) / d) - min_jerk(i / d) for i in range(d)) > vf:
                 d += 1
@@ -1194,6 +1255,8 @@ class Gaze:
             y = self.hyaw[t] + math.copysign(lim, d)
         self.gy_prev = y
         tr = getattr(self, "transit", None)
+        if tr is not None and tr.get("eih"):                                   # in-range eye path: only float rounding here
+            return y, p, s
         if tr is not None and self.pol.get("transit_abort") and not self.ok(t, self.target):
             ly, lp = look_at(self.cam(t), self.target)                           # pinned and the target is out of reach:
             self.transit = None; self.fix_t0 = t; self.anchor = (y, p, ly, lp, self.hyaw[t])   # hold here, re-pick (limit)
