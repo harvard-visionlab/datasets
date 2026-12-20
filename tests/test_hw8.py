@@ -101,3 +101,29 @@ def test_v2nlc_eye_steps_bounded():
     eih = arr["eye_in_head_deg"][:, 0]; vf = gaze.POLICIES["hw8v2nLc"]["shift_dps"] * gaze.DT_MS / 1000.0
     assert np.abs(eih).max() <= 46.5 + 1e-6
     assert (np.abs(np.diff(eih)) <= vf + np.abs(w(np.diff(arr["head_yaw_deg"]))) + 1.0).all()
+
+
+def _seam_walk(pol, seed, off=170.0, n=300):
+    """Four 150 deg head turns at 30 deg/frame that cross the +-180 seam; fake renderer (no targets, 3 m depth)."""
+    from datasets.prep.procthor_routes import gaze, thor
+    w = lambda x: (x + 180.0) % 360.0 - 180.0
+    dh = np.zeros(n)
+    for t0 in (40, 100, 160, 220):
+        dh[t0:t0 + 5] = 30.0
+    hyu = np.cumsum(dh) + off; r = np.radians(hyu); pos = np.cumsum(0.1 * np.stack([np.sin(r), np.cos(r)], -1), 0)
+
+    def shot(t, y, p):
+        return np.zeros((thor.H, thor.W, 3), np.uint8), np.zeros((thor.H, thor.W, 4), np.uint8), np.full((thor.H, thor.W), 3.0, np.float32), {}
+    arr, _ = gaze.run_walk(shot, pos, r, np.zeros((0, 2)), np.zeros(0, int), np.zeros(n, int), pol, np.random.default_rng(50 + seed),
+                           head_yaw_deg=w(hyu), head_pitch_deg=np.full(n, 10.0), state=np.full(n, "moving"))
+    return arr
+
+
+def test_v2nlc_eye_not_pinned_across_seam():
+    """Fable review finding 1+2: with the head turning across +-180, hw8v2nL / early v2nLc pinned the eye at the limit for
+    60+ frames (8/10 seeds); v2nLc (continuous clamp, transit abort) releases it within a few frames."""
+    for seed in (5, 7, 8, 9):
+        eih = _seam_walk("hw8v2nLc", seed)["eye_in_head_deg"][:, 0]
+        s, l = hw8.runs(np.abs(eih) >= 46.4)
+        assert (l.max() if len(l) else 0) <= 8, (seed, l.max())
+        assert np.abs(eih).max() <= 46.5 + 1e-6

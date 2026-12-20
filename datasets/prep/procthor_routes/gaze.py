@@ -399,7 +399,9 @@ POLICIES["hw8v2nL"] = dict(POLICIES["hw8v2n"], eih_lim=46.5)
 # transit_cont: a multi-frame gaze shift keeps its turning direction (the target's yaw is unwrapped frame to frame);
 # v2nL re-wrapped it each frame, so a target near 180 deg flipped the shift mid-way (87-94 deg 1-frame eye snaps at the
 # eye limit, 87 frames > 60 deg in the full render).
-POLICIES["hw8v2nLc"] = dict(POLICIES["hw8v2nL"], lib_yaw_max=45.3, transit_cont=True)
+# transit_abort (Fable review 2026-12-20): a shift ends when its target is passed, or when the eye is pinned at the limit
+# and the target is out of reach (ok() fails), instead of re-timing forever; the next frame re-picks (cause limit / passed).
+POLICIES["hw8v2nLc"] = dict(POLICIES["hw8v2nL"], lib_yaw_max=45.3, transit_cont=True, transit_abort=True)
 # round 3 (George 2026-12-15): novel=True: the route is hw8.novel_route (novelty-biased goals on the plan's reachable grid,
 # from the plan's start point) instead of the goalwalks route; walking speed x hw8.SPEED (1.5)
 SEG_CLASSES = ("floor", "wall", "door", "furniture", "other")
@@ -1063,6 +1065,11 @@ class Gaze:
             self.log.append(dict(t=t, id="start", kind="travel", amp_deg=0.0, P=[round(float(x), 3) for x in P], cause="start", a_near=None))
             self.gy_prev = y; self.gy_hist = [y]; self.gp_hist = [p]; self.turn_dir, self.onset_pending, self.onset_goal, self.onset_step = 0, False, None, False
             return y, p, False
+        if getattr(self, "transit", None) is not None and pol.get("transit_abort") and (
+                np.linalg.norm(self.target - cam) < 0.6 or (pol.get("floor_release") and self.target[1] < 0.3
+                                                            and math.hypot(self.target[0] - cam[0], self.target[2] - cam[2]) < pol["floor_release"])):
+            ly, lp = look_at(cam, self.target)                                   # target passed mid-shift: stop here, re-pick
+            self.transit = None; self.anchor = (self.gy_hist[-1], self.gp_hist[-1], ly, lp, self.hyaw[t - 1])
         if getattr(self, "transit", None) is not None:                          # multi-frame gaze shift in progress
             tr = self.transit; tr["k"] += 1; ly, lp = look_at(cam, self.target); f = min_jerk(min(1.0, tr["k"] / tr["d"]))
             if "dy" in tr:                                                     # transit_cont: the shift keeps its direction
@@ -1181,8 +1188,16 @@ class Gaze:
         lim = self.pol["eih_lim"]; d = wrap_deg(y - self.hyaw[t])
         if abs(d) <= lim:
             return y, p, s
-        y = self.hyaw[t] + math.copysign(lim, d); self.gy_prev = y
+        if self.pol.get("transit_cont"):                                       # stay in the transit's unwrapped yaw frame
+            y = y - (d - math.copysign(lim, d))
+        else:
+            y = self.hyaw[t] + math.copysign(lim, d)
+        self.gy_prev = y
         tr = getattr(self, "transit", None)
+        if tr is not None and self.pol.get("transit_abort") and not self.ok(t, self.target):
+            ly, lp = look_at(self.cam(t), self.target)                           # pinned and the target is out of reach:
+            self.transit = None; self.fix_t0 = t; self.anchor = (y, p, ly, lp, self.hyaw[t])   # hold here, re-pick (limit)
+            return y, p, s
         if tr is not None:
             ly, lp = look_at(self.cam(t), self.target); vf = self.pol.get("shift_dps", 0.0) * self.dt / 1000.0
             if "dy" in tr:                                                     # remaining shift, same direction as before
@@ -1300,9 +1315,10 @@ def run_walk(shot, pos, psi, goals, gf, room, pname, rng, head_yaw_deg=None, hea
     DT = g.dt
     eye = np.zeros((N, thor.H, thor.W, 3), np.uint8); yaw_g = np.zeros(N); pitch_g = np.zeros(N); sacc = np.zeros(N, bool)
     tid = np.full(N, -1); hits = []; frame = None; lands = {}; segsh = np.zeros((N, 5), np.float16); cid = []
+    dmin = np.zeros(N, np.float32)                                             # nearest surface per frame (inside-geometry check)
     for t in range(N):
         y_, p_, s_ = g.direction(t, frame)
-        rgb, seg, dep, c2id = shot(t, y_, p_); g.c2id = c2id
+        rgb, seg, dep, c2id = shot(t, y_, p_); g.c2id = c2id; dmin[t] = float(np.min(dep))
         eye[t], yaw_g[t], pitch_g[t], sacc[t], tid[t] = rgb, y_, p_, s_, len(g.log) - 1
         segsh[t] = seg_shares(seg, c2id); cid.append(str(c2id.get(tuple(int(v) for v in seg[thor.H // 2, thor.W // 2, :3]), "")))
         frame = (g.cam(t), y_, p_, rgb, seg, dep)
@@ -1336,7 +1352,7 @@ def run_walk(shot, pos, psi, goals, gf, room, pname, rng, head_yaw_deg=None, hea
     arrays = dict(eye=eye, pos_u=pos, psi_u=psi, yaw_deg=yaw_g, pitch_deg=pitch_g, eye_in_head_deg=np.stack([rel, relp], -1),
                   head_pitch_deg=g.hpitch.copy(), head_pitch_offset_deg=g.hpitch - g.hbase, seg_share=segsh,
                   target_kind=np.array([g.log[i]["kind"] for i in tid]), centre_id=np.array(cid), head_yaw_deg=g.hyaw.copy(),
-                  saccade=sacc, fix_idx=tid,
+                  saccade=sacc, fix_idx=tid, eye_depth_min=dmin,
                   fix_t=np.array([L["t"] for L in g.log]), amp_deg=np.array([L.get("amp_deg", 0.0) for L in g.log]),
                   targets=np.array([L["P"] for L in g.log]), kinds=np.array([L["kind"] for L in g.log]),
                   causes=np.array([L.get("cause", "") for L in g.log]),
@@ -1484,8 +1500,10 @@ def run_hw8(c, cam_id, house, plan_pos, plan_gf, split, hi, seed, pname, L, N=No
     bb = np.array([thor.to_habitat(x, zz, q)[2] for (x, zz), q in zip(pos, m["travel_deg"])])
     st = m["state"]; rec.update(dist_m=round(float(m["s"][-1]), 1), pause_share=round(float(np.isin(st, ("pause", "pre_walk")).mean()), 3),
                                 goals_reached=int((m["goal_frames"] < N).sum()))
-    if head_frames:                                                            # preview: the head camera view
-        arrays["head"] = np.stack([shot(t, float(m["head_yaw_deg"][t]), float(m["head_pitch_deg"][t]))[0] for t in range(N)])
+    if head_frames:                                                            # the head camera view (+ nearest surface)
+        hs_ = [shot(t, float(m["head_yaw_deg"][t]), float(m["head_pitch_deg"][t])) for t in range(N)]
+        arrays["head"] = np.stack([x[0] for x in hs_]); arrays["head_depth_min"] = np.array([float(np.min(x[2])) for x in hs_], np.float32)
+        del hs_
     rec.update(rooms_visited=int(len(set(room.tolist()))))
     return arrays, rec, dict(pos_h=hb[:, :2], head_h=hb[:, 2], body_h=bb, travel_deg=m["travel_deg"], state=st, s_m=m["s"],
                              lib_src=m["src"], goal_frames=m["goal_frames"])

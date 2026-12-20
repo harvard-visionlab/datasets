@@ -1,0 +1,186 @@
+"""hw8 data-quality gates (Fable review 2026-12-20, after the hw8v2nL head / eye snap defects). Zero violations allowed.
+
+People's limits come from the Nymeria library (hw8.build_library), measured where the quantity is well defined (both
+frames |head pitch| < 40 deg; yaw is ill-defined when looking steeply down):
+  head yaw step <= 60.8 deg/frame (max; p99.99 45.3 = hw8.YAW_STEP_MAX), head pitch step <= 32.9 deg/frame (max),
+  travel-direction step while moving <= 60.1 deg/frame (max), speed <= 3.78 m/s (max; > 2 m/s only in 4 recordings,
+  sustained smooth runs, kept as human).
+
+pose  (CPU, every walk, before a render): hw8_poses with the render's rng streams -> pose_checks per walk.
+render (300-walk gate after a sample render, and the builder index on every walk): render_checks per walk npz.
+
+    python -m datasets.prep.procthor_routes.hw8_gates pose --policy hw8v2nLc --split train --houses 0-9999 --out <pq>
+    python -m datasets.prep.procthor_routes.hw8_gates render --policy hw8v2nLc --glob '<render>/**/seed_*_hw8v2nLc.npz' --out <pq>
+"""
+from __future__ import annotations
+
+import argparse
+import math
+import sys
+from pathlib import Path
+
+import numpy as np
+
+DT = 0.115 / 1.3                    # s per frame
+PEOPLE = dict(head_yaw_step=60.8, head_pitch_step=32.9, travel_step_moving=60.1, speed=3.78)
+REACH_TOL = 0.18                    # m: half the 0.25 m reachable-grid diagonal (a point farther from every node is off the grid)
+DEPTH_MIN = 0.1                     # m: nearest surface; closer = camera inside / through geometry (head radius ~0.1 m)
+SAC_RUN_MAX = 17                    # frames: a 180 deg shift at the 225 deg/s cap (min-jerk) takes 17 frames
+EIH_PIN = 46.4                      # deg: at the eye limit
+
+
+def wrap(a):
+    return (np.asarray(a, float) + 180.0) % 360.0 - 180.0
+
+
+def runs(m):
+    m = np.asarray(m, bool); d = np.diff(np.r_[0, m.astype(int), 0]); s = np.nonzero(d == 1)[0]; return s, np.nonzero(d == -1)[0] - s
+
+
+def longest(m):
+    _, ln = runs(m); return int(ln.max()) if len(ln) else 0
+
+
+def sway_rate(pol):
+    """Upper bound of the gait sway's lateral speed (m/s) at people's max speed (hw8.gait_sway: phase-locked sway + side-steps)."""
+    from .hw8 import GAIT
+    g = dict(GAIT, **(pol.get("motion_kw", {}).get("gait") or {}))
+    return g["amp"] * 2 * math.pi / g["stride"] * PEOPLE["speed"] + (1.875 * g["side_m"] / g["side_s"] if g["side_per_min"] > 0 else 0.0)
+
+
+def _viol(out, lims):
+    return [k for k, (v, lim) in lims.items() if not (v <= lim)]
+
+
+def pose_checks(m, pol, reach=None) -> dict:
+    """m: hw8.motion dict (pos_u, head_yaw_deg, head_pitch_deg, travel_deg, state). Per-walk maxima + violations."""
+    pos, hy, hp, tr = (np.asarray(m[k], float) for k in ("pos_u", "head_yaw_deg", "head_pitch_deg", "travel_deg"))
+    finite = all(np.isfinite(x).all() for x in (pos, hy, hp, tr))
+    step = np.hypot(*np.diff(pos, axis=0).T); moving = step > 0.2 * DT        # per frame pair, walking faster than 0.2 m/s
+    out = dict(nonfinite=int(not finite), head_yaw_step=float(np.abs(wrap(np.diff(hy))).max()),
+               head_pitch_step=float(np.abs(np.diff(hp)).max()), pos_step=float(step.max()), speed_max=float(step.max() / DT),
+               travel_step_moving=float(np.abs(wrap(np.diff(tr)))[moving].max()) if moving.any() else 0.0,
+               still_run_s=longest(step < 1e-4) * DT)
+    if reach is not None:
+        R = np.asarray(reach, float)[:, :2]                                    # nearest node per frame (numpy; no scipy needed)
+        out["reach_dist"] = float(max(np.sqrt(((R[None] - c[:, None]) ** 2).sum(-1)).min(1).max() for c in np.array_split(pos, max(1, len(pos) // 200))))
+    lims = dict(nonfinite=(out["nonfinite"], 0), head_yaw_step=(out["head_yaw_step"], PEOPLE["head_yaw_step"]),
+                head_pitch_step=(out["head_pitch_step"], PEOPLE["head_pitch_step"]),
+                pos_step=(out["pos_step"], (PEOPLE["speed"] + sway_rate(pol)) * DT),
+                travel_step_moving=(out["travel_step_moving"], PEOPLE["travel_step_moving"]))
+    if reach is not None:
+        lims["reach_dist"] = (out["reach_dist"], REACH_TOL)
+    out["violations"] = ",".join(_viol(out, lims))
+    out["still_run_over_pause_cap"] = int(out["still_run_s"] > 5.0)            # reported (route may end early), not a gate
+    return out
+
+
+def _dirs(y, p):
+    y, p = np.radians(y), np.radians(p); return np.stack([np.cos(p) * np.sin(y), -np.sin(p), np.cos(p) * np.cos(y)], -1)
+
+
+def rot3d(y, p):
+    v = _dirs(y, p); return np.degrees(np.arccos(np.clip((v[1:] * v[:-1]).sum(-1), -1, 1)))
+
+
+def render_checks(z, pol, rgb=None, view="eye") -> dict:
+    """z: a render npz (gaze.run_hw8 arrays). rgb: the stored camera's frames (view "eye" / "head") for the duplicate-frame
+    check (optional): identical consecutive frames while that camera moved."""
+    from .thor import CAM_H
+    ey, ep, hy, hp = (np.asarray(z[k], float) for k in ("yaw_deg", "pitch_deg", "head_yaw_deg", "head_pitch_deg"))
+    pos = np.asarray(z["pos_u"], float); sac = np.asarray(z["saccade"], bool); fi = np.asarray(z["fix_idx"], int)
+    tg = np.asarray(z["targets"], float); eih = wrap(ey - hy); eihp = ep - hp
+    cam = np.c_[pos[:, 0], np.full(len(pos), CAM_H), pos[:, 1]]
+    T = tg[fi[1:]]                                                              # the target fixated at t+1, seen from t and t+1
+    b0 = np.degrees(np.arctan2(T[:, 0] - cam[:-1, 0], T[:, 2] - cam[:-1, 2])); b1 = np.degrees(np.arctan2(T[:, 0] - cam[1:, 0], T[:, 2] - cam[1:, 2]))
+    vf = pol.get("shift_dps", 0.0) * DT; dh = np.abs(wrap(np.diff(hy)))
+    excess = np.abs(wrap(np.diff(eih))) - (vf + dh + np.abs(wrap(b1 - b0)) + 1.0)
+    arrs = [z[k] for k in ("yaw_deg", "pitch_deg", "head_yaw_deg", "head_pitch_deg", "pos_u", "eye_in_head_deg")]
+    out = dict(nonfinite=int(not all(np.isfinite(np.asarray(a, float)).all() for a in arrs)),
+               head_yaw_step=float(dh.max()), head_pitch_step=float(np.abs(np.diff(hp)).max()),
+               eye_rot3d=float(rot3d(ey, ep).max()), head_rot3d=float(rot3d(hy, hp).max()),
+               eye_step_excess=float(max(0.0, excess.max())), eye_snaps=int((excess > 0).sum()),
+               sac_run=longest(sac), pin_run=longest(np.abs(eih) >= EIH_PIN), eih_yaw_abs=float(np.abs(eih).max()),
+               eih_pitch_min=float(eihp.min()), eih_pitch_max=float(eihp.max()), eih0=float(abs(eih[0]) + abs(eihp[0])))
+    for k in ("eye_depth_min", "head_depth_min"):
+        if k in z:
+            out[k] = float(np.min(z[k]))
+    if rgb is not None:
+        f = np.asarray(rgb); same = (f[1:] == f[:-1]).reshape(len(f) - 1, -1).all(1)
+        cy, cp = (ey, ep) if view == "eye" else (hy, hp)
+        moved = (np.hypot(*np.diff(pos, axis=0).T) > 1e-3) | (rot3d(cy, cp) > 0.1)
+        out["dup_frames"] = int((same & moved).sum()); out["flat_frames"] = int((f.reshape(len(f), -1).max(1) - f.reshape(len(f), -1).min(1) < 8).sum())
+    lim = pol.get("eih_lim", 40.0)
+    lims = dict(nonfinite=(out["nonfinite"], 0), head_yaw_step=(out["head_yaw_step"], PEOPLE["head_yaw_step"]),
+                head_pitch_step=(out["head_pitch_step"], PEOPLE["head_pitch_step"]), eye_snaps=(out["eye_snaps"], 0),
+                sac_run=(out["sac_run"], SAC_RUN_MAX), eih_yaw_abs=(out["eih_yaw_abs"], lim + 1e-3),
+                eih_pitch_min=(-out["eih_pitch_min"], 20.0 + 1e-3), eih_pitch_max=(out["eih_pitch_max"], 50.0 + 1e-3), eih0=(out["eih0"], 1e-3))
+    for k in ("eye_depth_min", "head_depth_min"):
+        if k in out:
+            lims[k] = (-out[k], -DEPTH_MIN)
+    for k in ("dup_frames", "flat_frames"):
+        if k in out:
+            lims[k] = (out[k], 0)
+    out["violations"] = ",".join(_viol(out, lims))
+    return out
+
+
+# ---------------------------------------------------------------- CLI -------------------------------------------------
+def _pose_house(args):
+    import os
+    from . import gaze, hw8, thor
+    hi, split, pname, plan, houses_root, lib = args
+    G = _pose_house.__dict__
+    if "L" not in G:
+        G["L"] = hw8.load_library(lib); G["houses"] = thor.load_split(houses_root, split)
+    pd_ = Path(plan) / split / f"house_{hi:05d}"
+    if not (pd_ / "plan.npz").exists():
+        return []
+    z = np.load(pd_ / "plan.npz"); reach = np.load(pd_ / "reach.npy"); rows = []
+    for j, seed in enumerate(int(s) for s in z["seeds"]):
+        gf = z["goal_frames"][j]; gf = gf[gf >= 0]
+        m, _, _ = gaze.hw8_poses(G["houses"][hi], z["pos_u"][j], gf, split, hi, seed, pname, G["L"], None, pd_)
+        rows.append(dict(split=split, house=hi, seed=seed, **pose_checks(m, gaze.POLICIES[pname], reach)))
+    return rows
+
+
+def _render_one(args):
+    f, pname = args
+    from . import gaze
+    z = np.load(f, allow_pickle=True)
+    return dict(path=f, **render_checks(z, gaze.POLICIES[pname]))
+
+
+def main(argv=None) -> int:
+    import glob
+    from concurrent.futures import ProcessPoolExecutor
+    import pandas as pd
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("pose"); p.add_argument("--policy", required=True); p.add_argument("--split", required=True)
+    p.add_argument("--houses", required=True); p.add_argument("--plan", type=Path, required=True); p.add_argument("--houses-root", type=Path, required=True)
+    p.add_argument("--lib", type=Path, required=True); p.add_argument("--out", type=Path, required=True); p.add_argument("--workers", type=int, default=8)
+    r = sub.add_parser("render"); r.add_argument("--policy", required=True); r.add_argument("--glob", required=True)
+    r.add_argument("--out", type=Path, required=True); r.add_argument("--workers", type=int, default=8)
+    a = ap.parse_args(argv)
+    with ProcessPoolExecutor(a.workers) as ex:
+        if a.cmd == "pose":
+            lo, hi = (int(x) for x in a.houses.split("-"))
+            jobs = [(h, a.split, a.policy, str(a.plan), str(a.houses_root), str(a.lib)) for h in range(lo, hi + 1)]
+            df = pd.DataFrame([row for rows in ex.map(_pose_house, jobs, chunksize=4) for row in rows])
+        else:
+            fs = sorted(f for f in glob.glob(a.glob, recursive=True) if ".tmp" not in f)
+            df = pd.DataFrame(list(ex.map(_render_one, [(f, a.policy) for f in fs], chunksize=8)))
+    a.out.parent.mkdir(parents=True, exist_ok=True); df.to_parquet(a.out, index=False)
+    num = df.select_dtypes("number").drop(columns=[c for c in ("house", "seed") if c in df], errors="ignore")
+    print(f"{a.cmd}: {len(df)} walks; per-walk max of each quantity (max over walks / p99):")
+    for c in num:
+        print(f"  {c:20s} {num[c].max():10.3f}  {num[c].quantile(0.99):10.3f}")
+    bad = df[df["violations"] != ""]
+    vc = pd.Series([v for s in bad["violations"] for v in s.split(",")]).value_counts().to_dict() if len(bad) else {}
+    print(f"GATE {a.cmd} {'PASS' if bad.empty else 'FAIL'}: {len(bad)} walks with violations {vc}", flush=True)
+    return 0 if bad.empty else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

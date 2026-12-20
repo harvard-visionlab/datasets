@@ -166,10 +166,11 @@ def _scan(args) -> dict:
                amp_deg_median=float(np.median(amp)) if len(amp) else 0.0, share_limit_forced=float(np.mean(causes[1:] == "limit")) if len(amp) else 0.0,
                eye_in_head_max_abs_yaw_deg=float(np.abs(eih[:, 0]).max()), eye_in_head_pitch_min_deg=float(eih[:, 1].min()),
                eye_in_head_pitch_max_deg=float(eih[:, 1].max()), frames_over_limit=over, mean_brightness=float(x.mean()))
-    if V.get("hw8"):                                                      # head yaw step vs people's max (hw8.YAW_STEP_PEOPLE_MAX)
-        from .hw8 import YAW_STEP_PEOPLE_MAX
-        hs = np.abs(wrap(np.diff(d("head_headings")))) * 180.0 / math.pi
-        row.update(head_yaw_step_max_deg=float(hs.max()), head_frames_over_people=int((hs > YAW_STEP_PEOPLE_MAX).sum()))
+    if V.get("hw8"):                                                      # hw8_gates.render_checks: per-walk maxima, zero violations
+        from .gaze import POLICIES
+        from .hw8_gates import render_checks
+        gc = render_checks(z, POLICIES[POLICY], rgb, cam_key())
+        row.update({f"gate_{k}": v for k, v in gc.items()}); row["gate_failed"] = int(gc["violations"] != "")
     if V.get("extra"):
         row.update({f"seg_{c}_mean": float(m) for c, m in zip(SEG_CLASSES, f["seg_share"].astype(np.float64).mean(0))})
     fx = pd.DataFrame(dict(clip_id=clip_id, fixation_idx=np.arange(len(z["fix_t"]), dtype=np.int16), frame=z["fix_t"].astype(np.int16),
@@ -221,15 +222,21 @@ def cmd_index(a) -> int:
           "egomotion_head_4dof": head, "egomotion_body": body, "counts": df["folder"].value_counts().to_dict(),
           "frames_over_limit": int(df["frames_over_limit"].sum()),
           "eye_in_head_max_abs_yaw_deg": float(df["eye_in_head_max_abs_yaw_deg"].max()),
-          **({"head_yaw_step_max_deg": float(df["head_yaw_step_max_deg"].max()),
-              "head_frames_over_people": int(df["head_frames_over_people"].sum())} if V.get("hw8") else {}),
+          **({"gate_failed_walks": int(df["gate_failed"].sum()),
+              "gate_max": {c[5:]: float(df[c].max()) for c in df if c.startswith("gate_") and c not in ("gate_violations", "gate_failed")}}
+             if V.get("hw8") else {}),
           "gaze": {k: float(df[k].median()) for k in ("fix_ms_mean", "amp_deg_median", "share_limit_forced", "fixations")}}
     (a.work / "stats_train.json").write_text(json.dumps(st, indent=1))
     print(json.dumps(st, indent=1), flush=True)
-    bad = st["frames_over_limit"] + st.get("head_frames_over_people", 0)     # hw8: no head turns faster than people's
+    bad = st["frames_over_limit"] + st.get("gate_failed_walks", 0)            # hw8: hw8_gates.render_checks, zero violations
     if bad:
-        print(f"INDEX FAILED: {st['frames_over_limit']} frames over the eye limits, "
-              f"{st.get('head_frames_over_people', 0)} head yaw steps over people's maximum", flush=True)
+        if V.get("hw8"):
+            g_ = df[df["gate_failed"] == 1]
+            vc = pd.Series([v for x in g_["gate_violations"] for v in x.split(",")]).value_counts().to_dict()
+            print(f"gate violations: {vc}; e.g. {g_['src_path'].head(5).tolist()}", flush=True)
+        (out / "index" / "walks.parquet").replace(out / "index" / "walks.FAILED.parquet")   # encode cannot start from it
+        print(f"INDEX FAILED: {st['frames_over_limit']} frames over the eye limits, {st.get('gate_failed_walks', 0)} walks "
+              f"failing the hw8 gates", flush=True)
     return 0 if bad == 0 else 1
 
 
@@ -321,7 +328,7 @@ def cmd_verify(a) -> int:
         if (m.num_frames, m.width, m.height) != (N_STEPS, W, H) or abs((m.average_fps or 0) - FPS) > 1e-3:
             return f"record {i}: {m.num_frames} frames {m.width}x{m.height} fps {m.average_fps}"
         f = fields_of(np.load(rec["src_path"][i]))
-        for k in ARRAYS[1:]:
+        for k in ARRAYS:                                                      # every array field, positions included
             if read(cache, k, i)["data"][0].tobytes() != f[k].tobytes():
                 return f"record {i}: {k} differs from the render"
         for k, k2 in V["same"]:
