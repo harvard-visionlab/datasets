@@ -83,3 +83,21 @@ def test_snap_gates():
     L["valid"] = np.ones(len(L["spd"]), bool); L["off"][2000:] = 100.0
     assert hw8.library_snaps(L) > 0 and hw8.library_snaps(hw8.clean_library(L)) == 0
     assert hw8.yaw_steps_over([0, 10, 80, 85]) == 1 and hw8.yaw_steps_over([170, -170, 179]) == 0   # wraps at +-180
+
+
+def test_v2nlc_eye_steps_bounded():
+    """hw8v2nLc (fake renderer, sharp-turn walk): no 1-frame eye turn beyond one capped shift step plus the head's turn,
+    and the eye stays within its +-46.5 deg range."""
+    from datasets.prep.procthor_routes import gaze, thor
+    rng = np.random.default_rng(3); L = _lib(rng); a = np.linspace(0, 6 * np.pi, 1000)
+    pos = np.stack([3 * np.sin(a) + a * 0.3, 3 * np.cos(a)], -1); gf = np.array([150, 400, 650, 900])
+    m = hw8.motion("replay", pos, gf, 400, L, np.random.default_rng(4))
+
+    def shot(t, y, p):
+        return np.zeros((thor.H, thor.W, 3), np.uint8), np.zeros((thor.H, thor.W, 4), np.uint8), np.full((thor.H, thor.W), 5.0, np.float32), {}
+    arr, rec = gaze.run_walk(shot, m["pos_u"], np.radians(m["travel_deg"]), pos[gf], m["goal_frames"], np.zeros(400, int), "hw8v2nLc",
+                             np.random.default_rng(5), head_yaw_deg=m["head_yaw_deg"], head_pitch_deg=m["head_pitch_deg"], state=m["state"])
+    w = lambda x: (x + 180.0) % 360.0 - 180.0
+    eih = arr["eye_in_head_deg"][:, 0]; vf = gaze.POLICIES["hw8v2nLc"]["shift_dps"] * gaze.DT_MS / 1000.0
+    assert np.abs(eih).max() <= 46.5 + 1e-6
+    assert (np.abs(np.diff(eih)) <= vf + np.abs(w(np.diff(arr["head_yaw_deg"]))) + 1.0).all()

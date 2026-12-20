@@ -396,7 +396,10 @@ POLICIES["hw8v2nL"] = dict(POLICIES["hw8v2n"], eih_lim=46.5)
 # v2nLc (George 2026-12-20): v2nL's head had non-human 1-frame yaw snaps (45-118 deg, 0.03 % of frames, 9 % of walks),
 # copied from Nymeria frames where yaw is ill-defined (steep head pitch). Replay windows holding a yaw step above people's
 # well-defined range (hw8.YAW_STEP_MAX) are never chosen. Same routes and rng streams (rng_name hw8r).
-POLICIES["hw8v2nLc"] = dict(POLICIES["hw8v2nL"], lib_yaw_max=45.3)
+# transit_cont: a multi-frame gaze shift keeps its turning direction (the target's yaw is unwrapped frame to frame);
+# v2nL re-wrapped it each frame, so a target near 180 deg flipped the shift mid-way (87-94 deg 1-frame eye snaps at the
+# eye limit, 87 frames > 60 deg in the full render).
+POLICIES["hw8v2nLc"] = dict(POLICIES["hw8v2nL"], lib_yaw_max=45.3, transit_cont=True)
 # round 3 (George 2026-12-15): novel=True: the route is hw8.novel_route (novelty-biased goals on the plan's reachable grid,
 # from the plan's start point) instead of the goalwalks route; walking speed x hw8.SPEED (1.5)
 SEG_CLASSES = ("floor", "wall", "door", "furniture", "other")
@@ -1062,7 +1065,11 @@ class Gaze:
             return y, p, False
         if getattr(self, "transit", None) is not None:                          # multi-frame gaze shift in progress
             tr = self.transit; tr["k"] += 1; ly, lp = look_at(cam, self.target); f = min_jerk(min(1.0, tr["k"] / tr["d"]))
-            y = tr["y0"] + f * wrap_deg(ly - tr["y0"]); p = tr["p0"] + f * (lp - tr["p0"])
+            if "dy" in tr:                                                     # transit_cont: the shift keeps its direction
+                tr["dy"] += wrap_deg(ly - tr["y0"] - tr["dy"]); y = tr["y0"] + f * tr["dy"]
+            else:
+                y = tr["y0"] + f * wrap_deg(ly - tr["y0"])
+            p = tr["p0"] + f * (lp - tr["p0"])
             if tr["k"] >= tr["d"]:
                 self.transit = None; self.fix_t0 = t; self.anchor = (ly, lp, ly, lp, self.hyaw[t])
             self.gy_prev = y; return y, float(np.clip(p, self.hpitch[t] + PITCH_LIM[0], self.hpitch[t] + PITCH_LIM[1])), True
@@ -1135,6 +1142,8 @@ class Gaze:
             while Am * max(min_jerk((i + 1) / d) - min_jerk(i / d) for i in range(d)) > vf:
                 d += 1
             self.transit = dict(y0=y0, p0=p0, k=1, d=d); f = min_jerk(1.0 / d)
+            if pol.get("transit_cont"):
+                self.transit["dy"] = wrap_deg(y - y0)
             y, p = y0 + f * wrap_deg(y - y0), p0 + f * (p - p0)
         self.log.append(dict(t=t, id=oid, kind=kind, amp_deg=round(A, 2), P=[round(float(x), 3) for x in P], cause=cause, a_near=None))
         self.gy_prev = y; return y, float(np.clip(p, self.hpitch[t] + PITCH_LIM[0], self.hpitch[t] + PITCH_LIM[1])), True
@@ -1176,7 +1185,11 @@ class Gaze:
         tr = getattr(self, "transit", None)
         if tr is not None:
             ly, lp = look_at(self.cam(t), self.target); vf = self.pol.get("shift_dps", 0.0) * self.dt / 1000.0
-            Am = math.hypot(wrap_deg(ly - y), lp - p); d_ = max(1, int(math.ceil(Am / vf))) if vf > 0 else 1
+            if "dy" in tr:                                                     # remaining shift, same direction as before
+                tr["dy"] = tr["dy"] + wrap_deg(ly - tr["y0"] - tr["dy"]) + tr["y0"] - y; dyr = tr["dy"]
+            else:
+                dyr = wrap_deg(ly - y)
+            Am = math.hypot(dyr, lp - p); d_ = max(1, int(math.ceil(Am / vf))) if vf > 0 else 1
             while vf > 0 and Am * max(min_jerk((i + 1) / d_) - min_jerk(i / d_) for i in range(d_)) > vf:
                 d_ += 1
             tr.update(y0=y, p0=p, k=0, d=d_)
