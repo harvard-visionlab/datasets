@@ -24,6 +24,7 @@ import numpy as np
 
 DT = 0.115 / 1.3                    # s per frame
 PEOPLE = dict(head_yaw_step=60.8, head_pitch_step=32.9, travel_step_moving=60.1, speed=3.78)
+FP_MOVED_MAX = 0.01                 # m: hw8.motion's final footprint() (samples between sway_scale's checks: mm)
 REACH_TOL = 0.18                    # m: half the 0.25 m reachable-grid diagonal (a point farther from every node is off the grid)
 DEPTH_MIN = 0.1                     # m: nearest surface; closer = camera inside / through geometry (head radius ~0.1 m)
 NEAR_CLIP = 0.01                    # m: the AI2-THOR camera's near plane (Ld s300: 7-11 frames per camera at exactly 0.0100)
@@ -77,7 +78,8 @@ def pose_checks(m, pol, reach=None) -> dict:
         R = np.asarray(reach, float)[:, :2]                                    # nearest node per frame (numpy; no scipy needed)
         dist = lambda P: float(max(np.sqrt(((R[None] - c[:, None]) ** 2).sum(-1)).min(1).max() for c in np.array_split(P, max(1, len(P) // 200))))
         out["reach_dist"] = dist(pos); out["reach_dist_mid"] = dist(0.5 * (pos[1:] + pos[:-1]))   # midpoints: no hop over a gap
-    out["pos_d2"] = float(np.hypot(*np.diff(pos, 2, axis=0).T).max()) if len(pos) > 2 else 0.0      # reported: kinks / jumps (m)
+    d2 = np.hypot(*np.diff(pos, 2, axis=0).T); mv2 = moving[1:] & moving[:-1]                      # reported: kinks / jumps (m)
+    out["pos_d2"] = float(d2[mv2].max()) if mv2.any() else 0.0                                       # while moving (not starts / stops)
     if "fp_moved" in m:
         out["fp_moved"] = float(m["fp_moved"])                                 # reported: hw8.motion's last footprint() (m)
     lims = dict(nonfinite=(out["nonfinite"], 0), head_yaw_step=(out["head_yaw_step"], PEOPLE["head_yaw_step"]),
@@ -86,6 +88,8 @@ def pose_checks(m, pol, reach=None) -> dict:
                 travel_step_moving=(out["travel_step_moving"], PEOPLE["travel_step_moving"]))
     if reach is not None:
         lims["reach_dist"] = (out["reach_dist"], REACH_TOL); lims["reach_dist_mid"] = (out["reach_dist_mid"], REACH_TOL)
+    if "fp_moved" in out:                                                      # the jump-prone safety net must not act
+        lims["fp_moved"] = (out["fp_moved"], FP_MOVED_MAX)
     out["violations"] = ",".join(_viol(out, lims))
     out["still_run_over_pause_cap"] = int(out["still_run_s"] > 5.0)            # reported (route may end early), not a gate
     return out

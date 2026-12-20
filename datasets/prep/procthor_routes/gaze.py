@@ -427,7 +427,8 @@ POLICIES["hw8v2nLd"] = dict(POLICIES["hw8v2nLd2"])
 # (half the 0.25 m grid diagonal) of a reachable node, as tubes of 0.125 m around the edges between neighbouring
 # reachable nodes (hw8.footprint: every such point is within 0.177 m of a node, and the edge is flat along walls) (Ld s300: 93 / 103 of 320 walks with a frame < 0.1 m from a surface;
 # Ld pose gate: 211 of 320 search walks > 0.18 m off the grid, max 0.35 m). The corner-cut route is moved onto the
-# footprint without jumps (hw8.route_footprint, same arc parameter: timing unchanged), the gait sway shrinks smoothly
+# footprint without jumps (hw8.route_footprint; the arc length is re-measured, so goal frames and the rng-driven
+# replay windows differ from Ld), the gait sway shrinks smoothly
 # near its edge (hw8.sway_scale) + refix_land (refixation targets checked after landing, as pick_land).
 POLICIES["hw8v2nLe"] = dict(POLICIES["hw8v2nLd"], refix_land=True,
                             motion_kw=dict(POLICIES["hw8v2nLd"]["motion_kw"], reach_tol=0.125))
