@@ -11,6 +11,7 @@ render (300-walk gate after a sample render, and the builder index on every walk
 
     python -m datasets.prep.procthor_routes.hw8_gates pose --policy hw8v2nLc --split train --houses 0-9999 --out <pq>
     python -m datasets.prep.procthor_routes.hw8_gates render --policy hw8v2nLc --glob '<render>/**/seed_*_hw8v2nLc.npz' --out <pq>
+    python -m datasets.prep.procthor_routes.hw8_gates flow --glob '<render>/**/seed_*_hw8v2nLc.npz' --n 20     (render env: cv2)
 """
 from __future__ import annotations
 
@@ -125,6 +126,37 @@ def render_checks(z, pol, rgb=None, view="eye") -> dict:
     return out
 
 
+def flow_check(frames, yaw, pitch, lo=3.0, hi=30.0):
+    """Image vs pose agreement (render / pose desync): per frame pair, the camera rotation estimated from the images
+    (tracked corners -> essential matrix -> recoverPose; 90 deg HFOV pinhole) against the pose's 3-D rotation, on pairs
+    whose pose rotation is in [lo, hi] deg. Returns median |image - pose| (deg), and the image-vs-pose correlation at
+    pose lags -1 / 0 / +1 (a desync shows as a peak away from lag 0). Needs cv2 (render env)."""
+    import cv2
+    Hh, Ww = frames.shape[1:3]; f = (Ww / 2) / math.tan(math.radians(45)); K = np.array([[f, 0, Ww / 2], [0, f, Hh / 2], [0, 0, 1.0]])
+    pr = rot3d(yaw, pitch); est = np.full(len(pr), np.nan)
+    for t in np.nonzero((pr >= lo) & (pr <= hi))[0]:
+        g0 = cv2.cvtColor(frames[t], cv2.COLOR_RGB2GRAY); g1 = cv2.cvtColor(frames[t + 1], cv2.COLOR_RGB2GRAY)
+        p0 = cv2.goodFeaturesToTrack(g0, 200, 0.01, 4)
+        if p0 is None or len(p0) < 12:
+            continue
+        p1, st, _ = cv2.calcOpticalFlowPyrLK(g0, g1, p0, None, winSize=(15, 15), maxLevel=3)
+        ok = st.ravel() == 1
+        if ok.sum() < 12:
+            continue
+        E, m = cv2.findEssentialMat(p0[ok], p1[ok], K, method=cv2.RANSAC, threshold=1.0)
+        if E is None or E.shape != (3, 3):
+            continue
+        _, R, _, _ = cv2.recoverPose(E, p0[ok], p1[ok], K, mask=m)
+        est[t] = math.degrees(math.acos(float(np.clip((np.trace(R) - 1) / 2, -1, 1))))
+    v = np.isfinite(est)
+    corr = {}
+    for lag in (-1, 0, 1):
+        a = est[max(0, -lag):len(est) - max(0, lag)]; b = pr[max(0, lag):len(pr) - max(0, -lag)]; w = np.isfinite(a)
+        corr[lag] = float(np.corrcoef(a[w], b[w])[0, 1]) if w.sum() > 5 else float("nan")
+    return dict(pairs=int(v.sum()), med_abs_err=float(np.median(np.abs(est[v] - pr[v]))) if v.any() else float("nan"),
+                corr_lag_m1=corr[-1], corr_lag0=corr[0], corr_lag_p1=corr[1])
+
+
 # ---------------------------------------------------------------- CLI -------------------------------------------------
 def _pose_house(args):
     import os
@@ -154,7 +186,6 @@ def _render_one(args):
 def main(argv=None) -> int:
     import glob
     from concurrent.futures import ProcessPoolExecutor
-    import pandas as pd
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("pose"); p.add_argument("--policy", required=True); p.add_argument("--split", required=True)
@@ -162,7 +193,20 @@ def main(argv=None) -> int:
     p.add_argument("--lib", type=Path, required=True); p.add_argument("--out", type=Path, required=True); p.add_argument("--workers", type=int, default=8)
     r = sub.add_parser("render"); r.add_argument("--policy", required=True); r.add_argument("--glob", required=True)
     r.add_argument("--out", type=Path, required=True); r.add_argument("--workers", type=int, default=8)
+    fl = sub.add_parser("flow"); fl.add_argument("--glob", required=True); fl.add_argument("--n", type=int, default=20)
     a = ap.parse_args(argv)
+    if a.cmd == "flow":                                                        # render env (cv2, no pandas)
+        fs = sorted(f for f in glob.glob(a.glob, recursive=True) if ".tmp" not in f)[:a.n]; bad = 0
+        for f in fs:
+            z = np.load(f, allow_pickle=True)
+            for view, (y, p) in (("eye", ("yaw_deg", "pitch_deg")), ("head", ("head_yaw_deg", "head_pitch_deg"))):
+                if view in z:
+                    r_ = flow_check(z[view], np.asarray(z[y], float), np.asarray(z[p], float))
+                    worse = not (r_["corr_lag0"] >= max(r_["corr_lag_m1"], r_["corr_lag_p1"]) and r_["med_abs_err"] <= 2.0)
+                    bad += worse; print(f"{'BAD ' if worse else ''}{Path(f).parent.name}/{Path(f).name} {view} {r_}", flush=True)
+        print(f"GATE flow {'PASS' if not bad else 'FAIL'}: {bad} walk-views with lag != 0 or median error > 2 deg", flush=True)
+        return 0 if not bad else 1
+    import pandas as pd
     with ProcessPoolExecutor(a.workers) as ex:
         if a.cmd == "pose":
             lo, hi = (int(x) for x in a.houses.split("-"))
