@@ -206,14 +206,18 @@ def pause_left(lib):
     return lib["_pleft"]
 
 
-def replay(route, stops, N, lib, rng, w=W_COST, pauses=False, pause_q=None):
+def replay(route, stops, N, lib, rng, w=W_COST, pauses=False, pause_q=None, repeat_dh=True):
     """Speed along the route, head offset (deg, re travel) and head pitch per frame from matched Nymeria windows.
     stops: arc lengths where the walk should pause (goal arrivals). Returns s [N], off [N], hp [N], src [N] (library idx).
     pauses (George 2026-12-16, rule 3): each pause gets a duration drawn from the Nymeria pause durations (as hw8s); while
     it lasts, windows that are paused with about the remaining time left are chosen (a segment is cut where the window's
     pause and the drawn pause disagree), so pause lengths follow people instead of the 2 s segment grid.
     pause_q (George 2026-12-17: match people's pause median as the scorer measures it): pause durations drawn from these
-    quantiles (people's chord-measured pauses, evenly spaced probabilities) instead of the library's instantaneous ones."""
+    quantiles (people's chord-measured pauses, evenly spaced probabilities) instead of the library's instantaneous ones.
+    repeat_dh=False (George 2026-12-20, loop fix): a library frame already replayed in the last SEG frames adds no head
+    rotation (dh 0). In a pause the window is re-picked every 2 frames when its pause and the drawn one disagree, and the
+    same window can win again and again (src i0, i0+1, i0, i0+1, ...); its per-frame rotation was added each time, so a
+    window caught mid-turn spun the head (hw8v2nLe s300 house_00617: +1170 deg in one pause)."""
     cand = np.nonzero(lib["valid"])[0][::w["step"]]
     if pauses:
         PL = pause_left(lib); Fpl = PL[cand]; Fp = lib["paused"][cand]
@@ -252,6 +256,8 @@ def replay(route, stops, N, lib, rng, w=W_COST, pauses=False, pause_q=None):
                     L = k; sp, of, hq = sp[:L], of[:L], hq[:L]; break
             pos_s = min(pos_s + max(sp[k], 0.0) * DT, route.end); s[t + k] = pos_s; off[t + k] = of[k]; hp[t + k] = hq[k]; src[t + k] = i0 + k
             j = i0 + k; dh[t + k] = wrap(hw[j] - hw[j - 1]) if j > 0 and lib["stretch"][j - 1] == lib["stretch"][j] else 0.0
+            if not repeat_dh and (src[max(0, t + k - SEG):t + k] == j).any():  # a replayed frame again: no rotation
+                dh[t + k] = 0.0
             if pauses:
                 was_p = sp[k] < STILL; prem = prem - DT if was_p else 0.0
         cur = (sp[-1], of[-1], hq[-1]); t += L
@@ -270,21 +276,28 @@ def complementary(ref, off, dh, tau=0.7, tgt_wn=None, recenter=None, rng=None, w
     excursion durations, s, evenly spaced quantiles), on walking frames only (walking [n] bool); rng draws the durations.
     hold_ref "target": the clock and the return use the drift from the pull target (travel + human offset) instead.
     pull_tau (s): with recenter, also a continuous decay of the drift from the target (time constant pull_tau; the
-    return as the second half of the excursion, no new head-move onset; tjepa-redux 2026-12-17)."""
+    return as the second half of the excursion, no new head-move onset; tjepa-redux 2026-12-17).
+    unwrapped (George 2026-12-20): the recentre, return and pull errors are measured on the unwrapped head and target
+    (no wrap to +-180), so a replayed turn the route does not make is unwound. Wrapped, a person's turnaround replayed
+    where the route turns little left the head > 180 deg past the target and the shortest way on was to complete the
+    circle (hw8v2nLe s300: 121 of 146 turns > 250 deg, people 0.5 % of turns vs Le 1.2 %)."""
     n = len(ref); hy = np.zeros(n); hy[0] = ref[0] + off[0]; k = 1.0 - math.exp(-DT / tau)
     tg = np.degrees(np.unwrap(np.radians(np.asarray(ref, float) + off)))
     tg = inertia(tg, tgt_wn) if tgt_wn else tg                                 # smooth pull target (route kinks, cross-fades)
     if recenter:
-        rc = dict(dict(thresh=25.0, gain=0.9, dur0=0.25, dur_k=120.0, hold_q=None, hold_band=5.0, hold_gain=1.0, hold_ref="path", pull_tau=None), **recenter)
+        rc = dict(dict(thresh=25.0, gain=0.9, dur0=0.25, dur_k=120.0, hold_q=None, hold_band=5.0, hold_gain=1.0, hold_ref="path", pull_tau=None,
+                       unwrapped=False), **recenter)
+        wr = (lambda x: x) if rc["unwrapped"] else wrap
+        rf = np.degrees(np.unwrap(np.radians(np.asarray(ref, float)))) if rc["unwrapped"] else ref
         inc = np.zeros(n + 1); busy = 0; hq = rc["hold_q"]; x0 = None; rng = rng if rng is not None else np.random.default_rng(0)
         draw = lambda: float(np.interp(rng.random(), np.linspace(0, 1, len(hq)), hq)) / DT
         for t in range(1, n):
             h = hy[t - 1] + dh[t]; A = None
             if rc["pull_tau"]:                                                  # + continuous decay towards the target
-                h = h + float(wrap(tg[t] - h - inc[t])) * (1.0 - math.exp(-DT / rc["pull_tau"]))
-            e = float(wrap(tg[t] - h))
+                h = h + float(wr(tg[t] - h - inc[t])) * (1.0 - math.exp(-DT / rc["pull_tau"]))
+            e = float(wr(tg[t] - h))
             if hq:                                                             # head-on-path excursion clock
-                ep = float(wrap(ref[t] - h - inc[t])) if rc["hold_ref"] == "path" else float(wrap(tg[t] - h - inc[t]))
+                ep = float(wr(rf[t] - h - inc[t])) if rc["hold_ref"] == "path" else float(wr(tg[t] - h - inc[t]))
                 if abs(ep) <= rc["hold_band"] or (walking is not None and not walking[t]):
                     x0 = None
                 elif x0 is None:
@@ -532,7 +545,7 @@ def sway_scale(pos, off, reach, tol, k=4, n=11):
 
 
 def motion(variant, plan_pos, goal_frames, N, lib, rng, plan_rooms=None, objects=None, obj_rooms=None, speed=SPEED, head_wn=None, head_zeta=1.0, part_wn=None, sm=None, tau=0.7,
-           route_smooth=0.3, pauses=False, recenter=None, gait=None, w_cost=None, pause_q=None, reach=None, reach_tol=None):
+           route_smooth=0.3, pauses=False, recenter=None, gait=None, w_cost=None, pause_q=None, reach=None, reach_tol=None, repeat_dh=True):
     """Re-timed body path and head for one walk. variant 'replay' | 'sm'. plan_pos [M, 2] (x_u, z_u); goal_frames
     (plan frame indices, >= 0); plan_rooms [M] room per plan frame; objects [k, 3] (x_u, z_u, y) with obj_rooms [k].
     Returns dict pos_u [N, 2], travel_deg [N], head_yaw_deg [N], head_pitch_deg [N], state [N] (moving / pause /
@@ -543,13 +556,15 @@ def motion(variant, plan_pos, goal_frames, N, lib, rng, plan_rooms=None, objects
     penalty on spontaneous pauses; 0 lets them occur at the library rate). pause_q: replay pause-duration quantiles.
     reach_tol (m, with reach [K, 2+]): keep the camera within reach_tol of a grid edge between reachable nodes (George
     2026-12-20, depth option b: the corner cutting and sway may not leave the footprint the agent can stand on; see
-    footprint(), route_footprint(), sway_scale()); the returned fp_moved is how far the final safety footprint() moved."""
+    footprint(), route_footprint(), sway_scale()); the returned fp_moved is how far the final safety footprint() moved.
+    repeat_dh: see replay()."""
     R = Route(plan_pos, smooth=route_smooth)
     if reach_tol is not None:                                                  # the route on the footprint (its own arc
         R.on_footprint(route_footprint(R, reach, reach_tol - FP_MARGIN))       # length: speeds stay the walker's)
     gf = np.asarray(goal_frames, int); stops = R.s_of(R.s_plan[gf]); lib = scaled(lib, speed)
     if variant == "replay":
-        s, off, hp, src, dh = replay(R, stops, N, lib, rng, w=dict(W_COST, **(w_cost or {})), pauses=pauses, pause_q=pause_q); pos = R.at(s); ref = travel_ref(pos)
+        s, off, hp, src, dh = replay(R, stops, N, lib, rng, w=dict(W_COST, **(w_cost or {})), pauses=pauses, pause_q=pause_q,
+                                  repeat_dh=repeat_dh); pos = R.at(s); ref = travel_ref(pos)
         paused = np.r_[True, np.diff(s) < STILL * DT]
         hy = complementary(ref, off, dh, tau=tau, tgt_wn=part_wn, recenter=recenter, rng=rng if recenter and recenter.get("hold_q") else None, walking=~paused)
     else:

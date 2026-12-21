@@ -432,6 +432,13 @@ POLICIES["hw8v2nLd"] = dict(POLICIES["hw8v2nLd2"])
 # near its edge (hw8.sway_scale) + refix_land (refixation targets checked after landing, as pick_land).
 POLICIES["hw8v2nLe"] = dict(POLICIES["hw8v2nLd"], refix_land=True,
                             motion_kw=dict(POLICIES["hw8v2nLd"]["motion_kw"], reach_tol=0.125))
+# hw8v2nLf = Le + (George 2026-12-20) head turns as people's. Le s300 unseen failed shift_run (2 walks, 19 / 17 > 15):
+# turns > 250 deg were 1.2 % of Le's turns vs people's 0.50 % (Nymeria). Sources: a replay loop (repeat_dh=False: a
+# library frame replayed again within a segment adds no rotation; house_00617 spun +1170 deg in a pause) and recentre
+# continuing the circle after a replayed turnaround the route does not make (recenter unwrapped: the error is measured
+# without wrapping, so the replayed turn is unwound; 121 of 146 such turns).
+POLICIES["hw8v2nLf"] = dict(POLICIES["hw8v2nLe"], motion_kw=dict(
+    POLICIES["hw8v2nLe"]["motion_kw"], repeat_dh=False, recenter=dict(POLICIES["hw8v2nLe"]["motion_kw"]["recenter"], unwrapped=True)))
 # round 3 (George 2026-12-15): novel=True: the route is hw8.novel_route (novelty-biased goals on the plan's reachable grid,
 # from the plan's start point) instead of the goalwalks route; walking speed x hw8.SPEED (1.5)
 SEG_CLASSES = ("floor", "wall", "door", "furniture", "other")

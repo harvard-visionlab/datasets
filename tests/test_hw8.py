@@ -199,3 +199,35 @@ def test_motion_footprint_continuous():
         ca, cb = G.pose_checks(a, P, reach), G.pose_checks(b, P, reach)
         assert ca["reach_dist"] > 0.25 and cb["reach_dist"] <= 0.177 and cb["reach_dist_mid"] <= 0.177 and b["fp_moved"] < 1e-3
         assert cb["pos_step"] <= ca["pos_step"] + 0.01 and cb["violations"] == ""
+
+
+def test_replay_repeated_frames_add_no_rotation():
+    """Loop fix (hw8v2nLf): in pauses replay re-picks 2-frame windows and can replay the same library frames again; with
+    repeat_dh=False a frame replayed again within a segment adds no head rotation (a library that turns 20 deg/frame
+    while paused spun the head before)."""
+    rng = np.random.default_rng(0); L = _lib(rng); L["ref"] = np.where(L["paused"], 20.0, 0.0).cumsum().astype(np.float32)
+    L.update(hw8.features(L)); R = hw8.Route(_route()); stops = R.s_of(R.s_plan[np.array([200, 430, 700])])
+    rep = 0
+    for seed in range(4):
+        a = hw8.replay(R, stops, 600, L, np.random.default_rng(seed), pauses=True, pause_q=[0.3, 0.6])
+        b = hw8.replay(R, stops, 600, L, np.random.default_rng(seed), pauses=True, pause_q=[0.3, 0.6], repeat_dh=False)
+        src = b[3]; again = np.array([(src[max(0, t - hw8.SEG):t] == src[t]).any() for t in range(len(src))])
+        assert np.array_equal(a[3], src) and np.array_equal(a[0], b[0])           # same windows and speeds
+        assert np.all(b[4][again] == 0) and np.array_equal(a[4][~again], b[4][~again])
+        rep += int((again & (np.abs(a[4]) > 1)).sum())
+    assert rep > 0                                                               # loops occurred and used to rotate
+
+
+def test_recentre_unwinds_replayed_turn():
+    """hw8v2nLf recentre on the unwrapped error: a replayed 300 deg turn the route does not make is unwound (net ~0);
+    the wrapped error (Le) completes the circle instead (net ~360)."""
+    from datasets.prep.procthor_routes import gaze
+    rc = gaze.POLICIES["hw8v2nLe"]["motion_kw"]["recenter"]; assert "unwrapped" not in rc
+    assert gaze.POLICIES["hw8v2nLf"]["motion_kw"]["recenter"]["unwrapped"] and not gaze.POLICIES["hw8v2nLf"]["motion_kw"]["repeat_dh"]
+    n = 200; ref = np.zeros(n); off = np.zeros(n); dh = np.zeros(n); dh[20:35] = 20.0           # a person's 300 deg turn
+    walking = np.ones(n, bool); net = {}
+    for u in (False, True):
+        hy = hw8.complementary(ref, off, dh, recenter=dict(rc, unwrapped=u), rng=np.random.default_rng(0), walking=walking)
+        net[u] = np.cumsum(hw8.wrap(np.diff(hy)))
+    assert abs(net[False][-1] - 360) < 20 and abs(net[True][-1]) < 20
+    assert net[True].max() <= 300 + 1e-6                                          # never past the replayed turn
