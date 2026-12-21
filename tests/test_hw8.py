@@ -215,6 +215,9 @@ def test_replay_repeated_frames_add_no_rotation():
         assert np.array_equal(a[3], src) and np.array_equal(a[0], b[0])           # same windows and speeds
         assert np.all(b[4][again] == 0) and np.array_equal(a[4][~again], b[4][~again])
         rep += int((again & (np.abs(a[4]) > 1)).sum())
+        for j in np.unique(src):                                                 # each library frame rotates the head at
+            tj = np.flatnonzero((src == j) & (b[4] != 0))                        # most once per segment length
+            assert np.all(np.diff(tj) > hw8.SEG)
     assert rep > 0                                                               # loops occurred and used to rotate
 
 
@@ -231,3 +234,27 @@ def test_recentre_unwinds_replayed_turn():
         net[u] = np.cumsum(hw8.wrap(np.diff(hy)))
     assert abs(net[False][-1] - 360) < 20 and abs(net[True][-1]) < 20
     assert net[True].max() <= 300 + 1e-6                                          # never past the replayed turn
+
+
+def test_recentre_settles_when_offset_winds():
+    """Review M1: the human offset winds a full turn (0 -> 190, then the short way on to 360 = 0); the unwrapped
+    return-to-path and recentre must still agree (the head comes to rest), as the wrapped Le does."""
+    from datasets.prep.procthor_routes import gaze
+    n = 400; u = np.r_[np.zeros(20), np.linspace(0, 190, 40), np.linspace(190, 360, 40), np.full(n - 100, 360.0)]
+    off = hw8.wrap(u); ref = np.zeros(n); dh = np.zeros(n); walking = np.ones(n, bool)
+    for pn in ("hw8v2nLe", "hw8v2nLf"):
+        rc = gaze.POLICIES[pn]["motion_kw"]["recenter"]
+        hy = hw8.complementary(ref, off, dh, recenter=rc, rng=np.random.default_rng(0), walking=walking)
+        assert np.abs(hw8.wrap(np.diff(hy[200:]))).sum() < 5, pn                # at rest after the offset settled
+
+
+def test_motion_passes_lf_flags(monkeypatch):
+    """hw8v2nLf's repeat_dh and recenter.unwrapped reach replay() and complementary() through motion()."""
+    from datasets.prep.procthor_routes import gaze
+    seen = {}
+    rp, cp = hw8.replay, hw8.complementary
+    monkeypatch.setattr(hw8, "replay", lambda *a, **k: (seen.__setitem__("repeat_dh", k.get("repeat_dh")), rp(*a, **k))[1])
+    monkeypatch.setattr(hw8, "complementary", lambda *a, **k: (seen.__setitem__("unwrapped", k["recenter"].get("unwrapped")), cp(*a, **k))[1])
+    kw = dict(gaze.POLICIES["hw8v2nLf"]["motion_kw"]); kw.pop("reach_tol")
+    hw8.motion("replay", _route(), np.array([200, 430, 700]), 300, _lib(np.random.default_rng(0)), np.random.default_rng(1), **kw)
+    assert seen == dict(repeat_dh=False, unwrapped=True)

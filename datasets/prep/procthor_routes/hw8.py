@@ -288,7 +288,9 @@ def complementary(ref, off, dh, tau=0.7, tgt_wn=None, recenter=None, rng=None, w
         rc = dict(dict(thresh=25.0, gain=0.9, dur0=0.25, dur_k=120.0, hold_q=None, hold_band=5.0, hold_gain=1.0, hold_ref="path", pull_tau=None,
                        unwrapped=False), **recenter)
         wr = (lambda x: x) if rc["unwrapped"] else wrap
-        rf = np.degrees(np.unwrap(np.radians(np.asarray(ref, float)))) if rc["unwrapped"] else ref
+        # unwrapped: the path heading on the target's branch (within 180 of tg), so return-to-path and recentre never ask
+        # for headings a full turn apart when the human offset winds past +-180 (review M1: they then fought forever)
+        rf = tg - wrap(tg - np.asarray(ref, float)) if rc["unwrapped"] else ref
         inc = np.zeros(n + 1); busy = 0; hq = rc["hold_q"]; x0 = None; rng = rng if rng is not None else np.random.default_rng(0)
         draw = lambda: float(np.interp(rng.random(), np.linspace(0, 1, len(hq)), hq)) / DT
         for t in range(1, n):
